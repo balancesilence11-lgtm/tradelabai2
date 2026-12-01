@@ -1,27 +1,25 @@
-# TradeLab AI — MT5 Demo Account Synchronization
+TradeLab AI — Consolidated MT5 Account Sync + Demo Execution Bridge
 
-This package contains only the files changed/added for the read-only MT5 account-sync phase.
+CONTENTS
+- worker.js: latest account-sync Worker, retaining the existing authenticated demo execution queue/poll/ack API.
+- mt5/TradeLabDataBridge.mq5: consolidated EA v1.20 with quote/candle upload, demo account snapshots, and opt-in demo execution polling.
+- migrations/20261201_mt5_account_and_execution.sql: combined account-sync and execution-command D1 schema.
+- tests/mt5-execution-command-bridge.test.js: execution bridge tests from Phase 2.
 
-## Files
-- `worker.js` — complete replacement for the latest uploaded Worker (`worker(20261201-083318).js`).
-- `src/main.jsx` — complete replacement for the latest uploaded frontend (`main(20261201-083540).jsx`).
-- `mt5/TradeLabDataBridge.mq5` — updated read-only MT5 EA, version 1.10.
-- `migrations/20261201_mt5_account_sync.sql` — D1 schema for account snapshots and open positions.
+IMPORTANT DEPLOYMENT NOTES
+1. Your account-sync schema is already applied. Apply the combined migration now; its CREATE TABLE IF NOT EXISTS statements safely retain the existing account tables and add the execution command table/indexes.
+2. Deploy worker.js only if the currently deployed Worker is not the same account-sync-enabled Worker from the successful prior deployment. This file also retains the Phase 2 execution endpoints.
+3. Configure MT5_ACCOUNT_OWNER_EMAIL to the exact TradeLab sign-in email. Keep MT5_ACCOUNT_LOGIN and MT5_BRIDGE_TOKEN unchanged.
+4. Compile the consolidated EA in MetaEditor. Add https://tradelabai2.balancesilence11.workers.dev to MT5 WebRequest allowed URLs. Set InpBridgeToken to the existing MT5_BRIDGE_TOKEN.
+5. Attach to the configured DEMO account. Confirm quotes, candles and account snapshots still update.
 
-## Deployment order
-1. Apply `migrations/20261201_mt5_account_sync.sql` to the existing `tradelab-ai-db` D1 database (the same database bound to Worker as `DB`).
-2. Replace the project `worker.js` with this package's `worker.js` and deploy the Worker.
-3. In Cloudflare Worker Variables, add `MT5_ACCOUNT_OWNER_EMAIL` as a text variable containing the exact email used to sign in to TradeLab AI. This restricts account-data retrieval to that signed-in user. Keep the existing `MT5_ACCOUNT_LOGIN` and `MT5_BRIDGE_TOKEN` settings.
-4. Replace `src/main.jsx` with this package's `src/main.jsx` and deploy the frontend.
-5. Open the updated `mt5/TradeLabDataBridge.mq5` in MetaEditor. The two endpoint inputs already point to the current TradeLab Worker. Paste the existing `MT5_BRIDGE_TOKEN` into `InpBridgeToken`; do not change either URL unless the Worker domain changes.
-6. Compile and attach the EA to the US30 chart. Allow the Worker HTTPS host in MT5 WebRequest settings. Keep the terminal logged in to the configured demo account.
+EXECUTION SAFETY
+- EnableDemoExecution defaults to false. Do not change it during initial validation.
+- Worker-side MT5_DEMO_EXECUTION_ENABLED must also remain unset/false.
+- The initial command bridge accepts US30 MARKET commands only, max 0.10 lots, mandatory stop-loss and take-profit, and demo account binding.
+- The EA only polls/executes if EnableDemoExecution=true AND the terminal reports DEMO. The Worker also independently gates command creation.
+- No live-account execution is implemented. Do not enable execution until the UI workflow, terminal acknowledgement, and demo order lifecycle are verified end-to-end.
 
-## What changes
-- The EA sends a separate account snapshot every 5 seconds and continues existing quote/candle uploads.
-- Worker validates bridge token, configured `MT5_ACCOUNT_LOGIN`, demo environment, timestamps, account values and positions.
-- The database stores the latest account snapshot and replaces the open-position snapshot on each successful upload.
-- The authenticated account-read route checks both paid-user authentication and `MT5_ACCOUNT_OWNER_EMAIL`; the existing Account Overview polls it every 5 seconds.
-- Account page shows balance, equity, floating P/L, used/free margin, leverage, last sync, and open positions.
-
-## Safety
-This EA is read-only. It contains no `OrderSend`, `CTrade`, execution polling, or order acknowledgement logic. It does not open, modify or close positions. MT5 account sync refuses non-demo account modes. Existing Worker demo-execution routes are unchanged and remain governed by their existing independent feature gate; this release does not enable them.
+LIMITATIONS / VERIFICATION
+- The current main.jsx was inspected and does not yet contain an MT5 execution command form or execution-history UI. The Worker API and EA bridge are present; do not assume the TradeLab Trading Terminal currently submits MT5 commands. A separate frontend integration step is still required before end-to-end execution can be tested.
+- Worker syntax and EA compilation must be verified in their target environments. This package has not been deployed or compiled here.
