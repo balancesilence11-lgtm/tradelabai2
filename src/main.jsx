@@ -99,6 +99,7 @@ const navigation = [
   { name: 'Paper Performance', icon: BarChart3 },
   { name: 'Paper Data Backup', icon: ShieldCheck },
   { name: 'Trading Terminal', icon: TrendingUp },
+  { name: 'MT5 Execution', icon: Radio },
   { name: 'Smart Scanner', icon: SlidersHorizontal },
   { name: 'Risk Centre', icon: ShieldCheck },
   { name: 'Portfolio Risk', icon: ShieldCheck },
@@ -3493,6 +3494,65 @@ function BrokerConnectionsPage() {
     </>
   );
 }
+
+function MT5ExecutionPage() {
+  const [side,setSide]=useState('BUY');
+  const [volume,setVolume]=useState('0.01');
+  const [stopLoss,setStopLoss]=useState('');
+  const [takeProfit,setTakeProfit]=useState('');
+  const [commands,setCommands]=useState([]);
+  const [loading,setLoading]=useState(true);
+  const [submitting,setSubmitting]=useState(false);
+  const [error,setError]=useState('');
+  const [notice,setNotice]=useState('');
+  const load=async()=>{
+    try {
+      const r=await fetch('/api/mt5/execution/commands?limit=30',{credentials:'include',cache:'no-store'});
+      const d=await r.json();
+      if(!r.ok||d.ok===false) throw new Error(d.error||'Unable to load MT5 execution history.');
+      setCommands(Array.isArray(d.commands)?d.commands:[]); setError('');
+    } catch(e) { setError(e.message||'MT5 execution service unavailable.'); }
+    finally { setLoading(false); }
+  };
+  useEffect(()=>{load();const t=window.setInterval(load,5000);return()=>window.clearInterval(t);},[]);
+  const submit=async(e)=>{
+    e.preventDefault(); setError(''); setNotice('');
+    const lots=Number(volume),sl=Number(stopLoss),tp=Number(takeProfit);
+    if(!Number.isFinite(lots)||lots<=0||lots>0.10){setError('Volume must be greater than zero and no more than 0.10 lots.');return;}
+    if(!Number.isFinite(sl)||sl<=0||!Number.isFinite(tp)||tp<=0){setError('Enter valid positive stop-loss and take-profit prices.');return;}
+    if(!window.confirm(`Queue a ${side} MARKET order for US30, ${lots.toFixed(2)} lots, on the configured MT5 DEMO account? This may place a real broker order on that demo account.`)) return;
+    setSubmitting(true);
+    try {
+      const r=await fetch('/api/mt5/execution/commands',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol:'US30',side,orderType:'MARKET',quantity:lots,stopLoss:sl,takeProfit:tp,clientOrderId:(globalThis.crypto?.randomUUID?.()||`tl-${Date.now()}-${Math.random().toString(16).slice(2)}`)})});
+      const d=await r.json();
+      if(!r.ok||d.ok===false) throw new Error(d.error||'Order could not be queued.');
+      setNotice(`Command ${d.commandId} queued. It is not accepted until MT5 reports a broker acknowledgement.`);
+      setStopLoss('');setTakeProfit('');await load();
+    } catch(e) {setError(e.message||'Order submission failed.');}
+    finally {setSubmitting(false);}
+  };
+  const statusColor=s=>s==='ACCEPTED'?'#21d6a0':s==='REJECTED'||s==='EXPIRED'?'#fb7185':s==='SUBMISSION_UNKNOWN'?'#fbbf24':'#9ca3af';
+  return <>
+    <div className="welcome"><div><h1>MT5 Demo Execution</h1><div className="muted">Controlled US30 market-order bridge · broker acknowledgement and audit history.</div></div><div className="demo-badge">● DEMO ONLY · MAX 0.10 LOTS</div></div>
+    <div className="card" style={{borderColor:'#8a6727',marginBottom:18}}><strong>Execution safety notice</strong><p className="muted" style={{lineHeight:1.65,marginBottom:0}}>Orders are sent to the configured MT5 account only when both the Worker demo-execution flag and the EA's EnableDemoExecution input are enabled. The EA must be attached to the configured DEMO account. Initial scope is US30 MARKET orders only, maximum 0.10 lots, with mandatory stop-loss and take-profit. Never enable this bridge on a real-money account.</p></div>
+    <div className="card" style={{marginBottom:18}}><div className="card-heading"><h3>New MT5 demo order</h3><span className="tag">US30 · MARKET</span></div>
+      <form onSubmit={submit} className="form-grid" style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(180px,1fr))',gap:14}}>
+        <div className="field"><label>Instrument</label><input value="US30" readOnly/></div>
+        <div className="field"><label>Direction</label><select value={side} onChange={e=>setSide(e.target.value)}><option value="BUY">BUY</option><option value="SELL">SELL</option></select></div>
+        <div className="field"><label>Volume (lots · max 0.10)</label><input type="number" min="0.01" max="0.10" step="0.01" value={volume} onChange={e=>setVolume(e.target.value)} required/></div>
+        <div className="field"><label>Stop-loss price</label><input type="number" min="0.00001" step="any" value={stopLoss} onChange={e=>setStopLoss(e.target.value)} placeholder="Required" required/></div>
+        <div className="field"><label>Take-profit price</label><input type="number" min="0.00001" step="any" value={takeProfit} onChange={e=>setTakeProfit(e.target.value)} placeholder="Required" required/></div>
+        <div style={{display:'flex',alignItems:'end'}}><button className="execute-btn" type="submit" disabled={submitting} style={{width:'100%',opacity:submitting?.65:1}}>{submitting?'Queueing…':'Queue demo order'}</button></div>
+      </form>
+      {error&&<p className="negative" role="alert" style={{marginTop:12}}>{error}</p>}{notice&&<p className="positive" role="status" style={{marginTop:12}}>{notice}</p>}
+    </div>
+    <div className="card"><div className="card-heading"><h3>MT5 execution command history</h3><button className="secondary-btn" onClick={load} disabled={loading}>Refresh</button></div>
+      <div className="table-wrap"><table><thead><tr><th>Created</th><th>Symbol</th><th>Side</th><th>Volume</th><th>SL</th><th>TP</th><th>Status</th><th>Broker order</th><th>Retcode</th></tr></thead><tbody>{commands.length===0?<tr><td colSpan="9" className="empty">{loading?'Loading execution history…':'No MT5 execution commands yet.'}</td></tr>:commands.map(c=><tr key={c.id}><td>{c.createdAt?new Date(c.createdAt).toLocaleString():'—'}</td><td>{c.symbol}</td><td>{c.side}</td><td>{Number(c.volume).toFixed(2)}</td><td>{c.stopLoss}</td><td>{c.takeProfit}</td><td><strong style={{color:statusColor(c.status)}}>{c.status}</strong></td><td>{c.brokerOrderId||'—'}</td><td>{c.brokerRetcode??'—'}</td></tr>)}</tbody></table></div>
+      <p className="muted" style={{marginTop:12}}>QUEUED means awaiting the terminal. CLAIMED means the EA collected the command. ACCEPTED or REJECTED reflects the MT5 broker response. SUBMISSION_UNKNOWN requires manual reconciliation; do not retry blindly.</p>
+    </div>
+  </>;
+}
+
 function AccountOverviewPage({ trades = [] }) {
   const [accountName, setAccountName] = useState(() => localStorage.getItem('tradelab_account_label') || 'Trader Account');
   const [saved, setSaved] = useState(false);
@@ -6048,7 +6108,7 @@ function App() {
             <div className="welcome"><div><h1>AI Market Analysis</h1><div className="muted">Multi-factor technical assessment for the selected market.</div></div><div className="demo-badge">● TRANSPARENT RULES ENGINE</div></div>
             <AIAnalysisPanel candles={candles} symbol={selectedMarket} timeframe={period}/>
             <div className="card" style={{marginTop:18}}><div className="card-heading"><h3>Analysis timeframe</h3><span className="muted">Current instrument: {selectedMarket}</span></div><div className="periods">{[['1min','1m'],['5min','5m'],['15min','15m'],['30min','30m'],['1h','1h'],['4h','4h']].map(([v,l])=><button key={v} className={`period-btn ${period===v?'active':''}`} onClick={()=>setPeriod(v)}>{l}</button>)}</div></div>
-          </> : activePage === 'AI Assistant' ? <AIAssistant candles={candles} symbol={selectedMarket} timeframe={period}/> : activePage === 'Performance Analytics' ? <PerformanceAnalyticsPage/> : activePage === 'Paper Performance' ? <PaperPerformancePage/> : activePage === 'Paper Data Backup' ? <PaperDataBackupPage/> : activePage === 'Strategy Lab' ? <StrategyLab candles={candles} symbol={selectedMarket} timeframe={period} loading={candleLoading} error={candleError}/> : activePage === 'Risk Centre' ? <RiskCentre symbol={selectedMarket} marketPrice={currentMarket?.price}/> : activePage === 'Portfolio Risk' ? <PortfolioRiskPage/> : activePage === 'Trade Journal' ? <TradeJournal defaultSymbol={selectedMarket} marketPrice={currentMarket?.price}/> : activePage === 'Smart Scanner' ? <SmartScanner selectedMarket={selectedMarket} onSelectMarket={symbol => {setSelectedMarket(symbol);setActivePage('Market Analysis');}} onSendToPlanner={result => { localStorage.setItem('tradelab_scanner_plan_draft_v1', JSON.stringify({symbol:result.symbol,signal:result.signal,entry:result.price,atr:result.atr,timeframe:period,scannedAt:result.scannedAt,quality:result.signalQuality})); setSelectedMarket(result.symbol); setActivePage('Trade Planner'); }} timeframe={period} onTimeframeChange={setPeriod}/> : activePage === 'Trading Terminal' ? <TradingTerminalPage symbol={selectedMarket} price={currentMarket?.price} candles={candles}/> : activePage === 'Automation Centre' ? <AutomationCentrePage candles={candles} symbol={selectedMarket} timeframe={period}/> : activePage === 'Account Overview' ? <AccountOverviewPage trades={trades}/> : activePage === 'Broker Connections' ? <DerivLivePanel/> : activePage === 'Security Centre' ? <SecurityCentrePage/> : activePage === 'Billing & Subscription' ? <BillingSubscriptionPage/> : activePage === 'Settings' ? <SettingsPage/> : <div className="card page-placeholder"><div><Sparkles size={35} color="#20d6a1"/><h2>{activePage}</h2>
+          </> : activePage === 'AI Assistant' ? <AIAssistant candles={candles} symbol={selectedMarket} timeframe={period}/> : activePage === 'Performance Analytics' ? <PerformanceAnalyticsPage/> : activePage === 'Paper Performance' ? <PaperPerformancePage/> : activePage === 'Paper Data Backup' ? <PaperDataBackupPage/> : activePage === 'Strategy Lab' ? <StrategyLab candles={candles} symbol={selectedMarket} timeframe={period} loading={candleLoading} error={candleError}/> : activePage === 'Risk Centre' ? <RiskCentre symbol={selectedMarket} marketPrice={currentMarket?.price}/> : activePage === 'Portfolio Risk' ? <PortfolioRiskPage/> : activePage === 'Trade Journal' ? <TradeJournal defaultSymbol={selectedMarket} marketPrice={currentMarket?.price}/> : activePage === 'Smart Scanner' ? <SmartScanner selectedMarket={selectedMarket} onSelectMarket={symbol => {setSelectedMarket(symbol);setActivePage('Market Analysis');}} onSendToPlanner={result => { localStorage.setItem('tradelab_scanner_plan_draft_v1', JSON.stringify({symbol:result.symbol,signal:result.signal,entry:result.price,atr:result.atr,timeframe:period,scannedAt:result.scannedAt,quality:result.signalQuality})); setSelectedMarket(result.symbol); setActivePage('Trade Planner'); }} timeframe={period} onTimeframeChange={setPeriod}/> : activePage === 'Trading Terminal' ? <TradingTerminalPage symbol={selectedMarket} price={currentMarket?.price} candles={candles}/> : activePage === 'MT5 Execution' ? <MT5ExecutionPage/> : activePage === 'Automation Centre' ? <AutomationCentrePage candles={candles} symbol={selectedMarket} timeframe={period}/> : activePage === 'Account Overview' ? <AccountOverviewPage trades={trades}/> : activePage === 'Broker Connections' ? <DerivLivePanel/> : activePage === 'Security Centre' ? <SecurityCentrePage/> : activePage === 'Billing & Subscription' ? <BillingSubscriptionPage/> : activePage === 'Settings' ? <SettingsPage/> : <div className="card page-placeholder"><div><Sparkles size={35} color="#20d6a1"/><h2>{activePage}</h2>
             <p>This module is part of the TradeLab AI Pro development plan.</p>
             <p>We will activate its full functionality as we integrate market data, broker services and the platform backend.</p>
           </div></div>}
