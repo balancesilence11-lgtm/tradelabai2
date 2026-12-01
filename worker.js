@@ -1,6 +1,7 @@
 import { handleMarketIntelligence } from "./phase2_market_intelligence.js";
 import { validateSignalRecord, resolveSignalOutcome } from "./src/signal-validation.js";
 import { constantTimeEqual, isValidEmail, readJsonLimited } from "./src/security-hardening.js";
+import { validateBrokerOrder } from "./src/broker-execution-core.js";
 /*
  * TradeLab AI — Phase 2 Market Intelligence (additive module)
  * Requires existing Cloudflare Worker bindings: DB (D1), FINNHUB_API_KEY.
@@ -653,52 +654,7 @@ paymentRequired: !entitlement.active,
       ? "Your TradeLab AI subscription is active."
       : "An active hourly subscription is required to use paid features."
 };
-}
-/* =========================================
-BILLING TRANSACTION HISTORY
-========================================= */
-async function getBillingTransactions(request, env, user) {
-  if (!env.DB) {
-    console.error("Billing transactions unavailable: D1 binding DB is missing.");
-    return json({ ok: false, error: "Billing database is unavailable." }, 503);
-  }
-
-  const url = new URL(request.url);
-  const requestedLimit = Number.parseInt(url.searchParams.get("limit") || "10", 10);
-  const limit = Number.isFinite(requestedLimit)
-    ? Math.min(50, Math.max(1, requestedLimit))
-    : 10;
-
-  const result = await env.DB.prepare(`
-    SELECT
-      id,
-      provider,
-      amount_minor,
-      currency,
-      status,
-      description,
-      paid_at,
-      created_at
-    FROM payment_transactions
-    WHERE user_id = ?
-    ORDER BY COALESCE(paid_at, created_at) DESC, created_at DESC
-    LIMIT ?
-  `).bind(user.id, limit).all();
-
-  const transactions = (result?.results || []).map((row) => ({
-    id: row.id,
-    provider: row.provider,
-    amount: Number(row.amount_minor || 0) / 100,
-    currency: row.currency || BILLING_CURRENCY,
-    status: row.status,
-    description: row.description || "Subscription payment",
-    paidAt: row.paid_at || null,
-    createdAt: row.created_at || null
-  }));
-
-  return json({ ok: true, transactions, count: transactions.length, limit });
-}
-/* =========================================
+}/* =========================================
 FLUTTERWAVE WEBHOOK AND VERIFICATION
 ========================================= */
 function constantTimeStringEqual(a, b) {
@@ -1198,6 +1154,102 @@ async function handleMT5BridgeIngest(request, env) {
   }
   if (!quoteStored && candlesStored === 0) return json({ ok: false, error: "No market data was supplied." }, 400);
   return json({ ok: true, symbol, brokerSymbol, quoteStored, candlesStored, receivedAt: new Date().toISOString() });
+}
+
+/* =========================================
+MT5 DEMO EXECUTION COMMAND BRIDGE
+========================================= */
+function mt5ExecutionToken(request, env) {
+  const configured = String(env.MT5_BRIDGE_TOKEN || "").trim();
+  const supplied = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  return Boolean(configured && constantTimeEqual(supplied, configured));
+}
+
+async function handleMT5ExecutionUserRoute(request, env, user, url) {
+  if (!env.DB) return json({ ok: false, error: "Database unavailable." }, 503);
+  if (request.method === "POST") {
+    if (String(env.MT5_DEMO_EXECUTION_ENABLED || "").toLowerCase() !== "true") {
+      return json({ ok: false, error: "MT5 demo execution is not enabled in Worker configuration." }, 403);
+    }
+    const accountLogin = String(env.MT5_ACCOUNT_LOGIN || "").trim();
+    if (!/^[0-9]{1,32}$/.test(accountLogin)) return json({ ok: false, error: "MT5_ACCOUNT_LOGIN is not configured." }, 503);
+    let body;
+    try { body = await readJsonLimited(request, 8192); } catch { return json({ ok: false, error: "Invalid order payload." }, 400); }
+    let intent;
+    try {
+      intent = validateBrokerOrder({ ...body, broker: "mt5", environment: "demo" }, { validationOnly: true });
+    } catch (error) {
+      return json({ ok: false, code: error.code || "ORDER_INVALID", error: error.message || "Invalid order." }, error.status || 422);
+    }
+    if (intent.symbol !== "US30" || intent.orderType !== "MARKET") {
+      return json({ ok: false, error: "The initial MT5 demo bridge accepts MARKET orders for US30 only." }, 422);
+    }
+    if (intent.quantity > 0.1) return json({ ok: false, error: "Initial MT5 demo bridge volume is capped at 0.10 lots." }, 422);
+    if (!intent.stopLoss || !intent.takeProfit) {
+      return json({ ok: false, error: "Both stop-loss and take-profit are required for MT5 demo orders." }, 422);
+    }
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    try {
+      await env.DB.prepare(`INSERT INTO mt5_execution_commands
+        (id, user_id, account_login, environment, symbol, side, order_type, volume, stop_loss, take_profit, client_order_id, status, created_at, updated_at)
+        VALUES (?, ?, ?, 'demo', ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)`)
+        .bind(id, user.id, accountLogin, intent.symbol, intent.side, intent.orderType, intent.quantity, intent.stopLoss, intent.takeProfit, intent.clientOrderId, now, now).run();
+      return json({ ok: true, commandId: id, status: "QUEUED", broker: "mt5", environment: "demo", accountLogin, symbol: intent.symbol, message: "Order queued. It is not considered accepted until MT5 returns a broker acknowledgement." }, 202);
+    } catch (error) {
+      console.error("MT5 command queue insert failed:", error.message);
+      return json({ ok: false, error: "Unable to queue MT5 command. Apply the MT5 execution migration first." }, 503);
+    }
+  }
+  if (request.method === "GET") {
+    const limit = Math.max(1, Math.min(50, Number(url.searchParams.get("limit") || 20)));
+    const result = await env.DB.prepare(`SELECT id, symbol, side, order_type AS orderType, volume, stop_loss AS stopLoss, take_profit AS takeProfit, client_order_id AS clientOrderId, status, broker_order_id AS brokerOrderId, broker_retcode AS brokerRetcode, created_at AS createdAt, updated_at AS updatedAt FROM mt5_execution_commands WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`).bind(user.id, limit).all();
+    return json({ ok: true, commands: result.results || [] });
+  }
+  return json({ ok: false, error: "Method not allowed." }, 405, { Allow: "GET, POST" });
+}
+
+async function handleMT5ExecutionPoll(request, env) {
+  if (request.method !== "GET") return json({ ok: false, error: "Method not allowed." }, 405, { Allow: "GET" });
+  if (!mt5ExecutionToken(request, env)) return json({ ok: false, error: "Unauthorized MT5 terminal." }, 401);
+  const accountLogin = String(env.MT5_ACCOUNT_LOGIN || "").trim();
+  if (!/^[0-9]{1,32}$/.test(accountLogin)) return json({ ok: false, error: "MT5_ACCOUNT_LOGIN is not configured." }, 503);
+  if (String(new URL(request.url).searchParams.get("accountLogin") || "") !== accountLogin) return json({ ok: false, error: "Terminal account does not match the configured MT5 account." }, 403);
+  if (!env.DB) return json({ ok: false, error: "Database unavailable." }, 503);
+  const now = new Date().toISOString();
+  // Expire unclaimed requests quickly so a terminal reconnect cannot execute an old signal.
+  await env.DB.prepare(`UPDATE mt5_execution_commands SET status = 'EXPIRED', updated_at = ? WHERE account_login = ? AND status = 'QUEUED' AND julianday(created_at) < julianday('now', '-2 minutes')`).bind(now, accountLogin).run();
+  // Atomic claim prevents two terminal pollers from taking the same command.
+  const command = await env.DB.prepare(`UPDATE mt5_execution_commands SET status = 'CLAIMED', claimed_at = ?, updated_at = ?
+    WHERE id = (SELECT id FROM mt5_execution_commands WHERE account_login = ? AND environment = 'demo' AND status = 'QUEUED' AND julianday(created_at) >= julianday('now', '-2 minutes') ORDER BY created_at LIMIT 1)
+    AND status = 'QUEUED' RETURNING id, symbol, side, order_type AS orderType, volume, stop_loss AS stopLoss, take_profit AS takeProfit, client_order_id AS clientOrderId`)
+    .bind(now, now, accountLogin).first();
+  return json({ ok: true, command: command ? { ...command, environment: "demo" } : null, polledAt: now });
+}
+
+async function handleMT5ExecutionAck(request, env) {
+  if (request.method !== "POST") return json({ ok: false, error: "Method not allowed." }, 405, { Allow: "POST" });
+  if (!mt5ExecutionToken(request, env)) return json({ ok: false, error: "Unauthorized MT5 terminal." }, 401);
+  if (!env.DB) return json({ ok: false, error: "Database unavailable." }, 503);
+  let body;
+  try { body = await readJsonLimited(request, 4096); } catch { return json({ ok: false, error: "Invalid acknowledgement." }, 400); }
+  const id = String(body.commandId || "").trim();
+  const status = String(body.status || "").toUpperCase();
+  const brokerOrderId = String(body.brokerOrderId || "").slice(0, 64);
+  const brokerRetcode = Number(body.brokerRetcode);
+  const message = String(body.message || "").replace(/[<>\u0000-\u001f]/g, " ").slice(0, 240);
+  if (!/^[0-9a-f-]{36}$/i.test(id) || !["ACCEPTED", "REJECTED", "SUBMISSION_UNKNOWN"].includes(status) || !Number.isInteger(brokerRetcode)) {
+    return json({ ok: false, error: "Acknowledgement fields are invalid." }, 422);
+  }
+  if (status === "ACCEPTED" && !brokerOrderId) return json({ ok: false, error: "Broker order ID is required for accepted orders." }, 422);
+  const accountLogin = String(env.MT5_ACCOUNT_LOGIN || "").trim();
+  if (String(body.accountLogin || "") !== accountLogin) return json({ ok: false, error: "Terminal account does not match the configured MT5 account." }, 403);
+  const now = new Date().toISOString();
+  const result = await env.DB.prepare(`UPDATE mt5_execution_commands SET status = ?, broker_order_id = ?, broker_retcode = ?, terminal_message = ?, acknowledged_at = ?, updated_at = ?
+    WHERE id = ? AND account_login = ? AND status = 'CLAIMED'`)
+    .bind(status, brokerOrderId || null, brokerRetcode, message, now, now, id, accountLogin).run();
+  if (!result?.meta?.changes) return json({ ok: false, error: "Command not found, not claimed, or already acknowledged." }, 409);
+  return json({ ok: true, commandId: id, status, brokerOrderId: brokerOrderId || null, acknowledgedAt: now });
 }
 
 /* =========================================
@@ -9377,54 +9429,18 @@ socket.send(JSON.stringify(payload));
 // Ignore failed sends on closing connections.
 }
 }
-async function streamOpenUpstreamWebSocket(url, provider, timeoutMs = 10000) {
-    let socket;
-    try {
-        // Cloudflare Workers supports outbound WebSocket connections through
-        // the WebSocket constructor. Fetch() only accepts HTTP(S) URLs.
-        socket = new WebSocket(url);
-    } catch (error) {
-        throw new Error(`${provider} WebSocket could not be created: ${String(error?.message || error).slice(0, 180)}`);
-    }
-
-    await new Promise((resolve, reject) => {
-        let settled = false;
-        const finish = (error) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            if (error) {
-                try { socket.close(1011, "Upstream connection failed"); } catch {}
-                reject(error);
-            } else {
-                resolve();
-            }
-        };
-        const timer = setTimeout(() => {
-            finish(new Error(`${provider} WebSocket connection timed out.`));
-        }, timeoutMs);
-
-        socket.addEventListener("open", () => finish(), { once: true });
-        socket.addEventListener("error", () => {
-            finish(new Error(`${provider} WebSocket connection failed.`));
-        }, { once: true });
-        socket.addEventListener("close", event => {
-            if (!settled) {
-                finish(new Error(`${provider} WebSocket closed before opening (${event.code || "unknown"}).`));
-            }
-        }, { once: true });
-    });
-
-    return socket;
-}
-
 async function streamConnectTwelveData(env, symbols) {
     const apiKey = String(env.TWELVE_DATA_API_KEY || "").trim();
     if (!apiKey) throw new Error("Twelve Data API key is not configured.");
     const providerSymbols = symbols.map(streamProviderSymbol);
     const websocketUrl = "wss://ws.twelvedata.com/v1/quotes/price" +
         `?apikey=${encodeURIComponent(apiKey)}`;
-    const socket = await streamOpenUpstreamWebSocket(websocketUrl, "Twelve Data");
+    const response = await fetch(websocketUrl, { headers: { Upgrade: "websocket" } });
+    if (response.status !== 101 || !response.webSocket) {
+        throw new Error(`Twelve Data WebSocket handshake failed (${response.status}).`);
+    }
+    const socket = response.webSocket;
+    socket.accept();
     socket.send(JSON.stringify({ action: "subscribe", params: { symbols: providerSymbols.join(",") } }));
     return { socket, provider: "twelve_data", symbols: providerSymbols };
 }
@@ -9432,8 +9448,14 @@ async function streamConnectTwelveData(env, symbols) {
 async function streamConnectFinnhub(env, symbols) {
     const token = String(env.FINNHUB_API_KEY || "").trim();
     if (!token) throw new Error("Finnhub WebSocket fallback is not configured.");
-    const websocketUrl = `wss://ws.finnhub.io/?token=${encodeURIComponent(token)}`;
-    const socket = await streamOpenUpstreamWebSocket(websocketUrl, "Finnhub");
+    const response = await fetch(`wss://ws.finnhub.io?token=${encodeURIComponent(token)}`, {
+        headers: { Upgrade: "websocket" }
+    });
+    if (response.status !== 101 || !response.webSocket) {
+        throw new Error(`Finnhub WebSocket handshake failed (${response.status}).`);
+    }
+    const socket = response.webSocket;
+    socket.accept();
     const providerSymbols = symbols.map(symbol => marketFinnhubSymbol(streamProviderSymbol(symbol)));
     for (const symbol of providerSymbols) socket.send(JSON.stringify({ type: "subscribe", symbol }));
     return { socket, provider: "finnhub", symbols: providerSymbols };
@@ -10256,7 +10278,9 @@ async function routeRequest(request, env, ctx) {
 
     const originExempt = path === "/api/billing/webhook" ||
       path === "/api/flutterwave/webhook" ||
-      path === "/api/mt5/bridge/ingest";
+      path === "/api/mt5/bridge/ingest" ||
+      path === "/api/mt5/execution/poll" ||
+      path === "/api/mt5/execution/ack";
     if (path.startsWith("/api/") && !originExempt &&
         !["GET", "HEAD", "OPTIONS"].includes(method) &&
         !validOrigin(request, url)) {
@@ -10279,6 +10303,12 @@ async function routeRequest(request, env, ctx) {
     if (path === "/api/mt5/bridge/ingest") {
       return await handleMT5BridgeIngest(request, env);
     }
+    if (path === "/api/mt5/execution/poll") {
+      return await handleMT5ExecutionPoll(request, env);
+    }
+    if (path === "/api/mt5/execution/ack") {
+      return await handleMT5ExecutionAck(request, env);
+    }
 
     if (path === "/api/market" || path === "/api/candles") {
       return await handleMarket(request, env, url);
@@ -10299,6 +10329,10 @@ async function routeRequest(request, env, ctx) {
       const access = await requirePaidUser(request, env);
       if (access.response) return access.response;
       const user = access.user;
+
+      if (path === "/api/mt5/execution/commands") {
+        return await handleMT5ExecutionUserRoute(request, env, user, url);
+      }
 
       // Market intelligence is a protected API and runs only after authentication.
       if (path.startsWith("/api/market-intelligence/")) {
