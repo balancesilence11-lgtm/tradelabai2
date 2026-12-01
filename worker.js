@@ -1116,13 +1116,20 @@ async function handleMT5BridgeIngest(request, env) {
     if (![bid, ask, last, timestampMs].every(Number.isFinite) || bid <= 0 || ask <= 0 || last <= 0 || ask < bid || timestampMs <= 0 || timestampMs > Date.now() + 30000 || Date.now() - timestampMs > 120000) {
       return json({ ok: false, error: "Quote failed price or timestamp validation." }, 422);
     }
-    await env.DB.prepare(`
-      INSERT INTO mt5_market_quotes (symbol, broker_symbol, bid, ask, last, timestamp_ms, received_at_ms)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(symbol) DO UPDATE SET broker_symbol=excluded.broker_symbol, bid=excluded.bid,
-        ask=excluded.ask, last=excluded.last, timestamp_ms=excluded.timestamp_ms, received_at_ms=excluded.received_at_ms
-    `).bind(symbol, brokerSymbol, bid, ask, last, Math.floor(timestampMs), Date.now()).run();
-    quoteStored = true;
+    // Avoid duplicate/replayed quote writes. The EA sends quotes at a controlled
+    // interval; this server-side guard also protects against rapid retries.
+    const previousQuote = await env.DB.prepare(
+      `SELECT timestamp_ms FROM mt5_market_quotes WHERE symbol = ? LIMIT 1`
+    ).bind(symbol).first();
+    if (!previousQuote || Math.floor(timestampMs) - Number(previousQuote.timestamp_ms || 0) >= 8000) {
+      await env.DB.prepare(`
+        INSERT INTO mt5_market_quotes (symbol, broker_symbol, bid, ask, last, timestamp_ms, received_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(symbol) DO UPDATE SET broker_symbol=excluded.broker_symbol, bid=excluded.bid,
+          ask=excluded.ask, last=excluded.last, timestamp_ms=excluded.timestamp_ms, received_at_ms=excluded.received_at_ms
+      `).bind(symbol, brokerSymbol, bid, ask, last, Math.floor(timestampMs), Date.now()).run();
+      quoteStored = true;
+    }
   }
 
   let candlesStored = 0;
@@ -1147,12 +1154,19 @@ async function handleMT5BridgeIngest(request, env) {
         ON CONFLICT(symbol, timeframe, candle_time_ms) DO UPDATE SET open=excluded.open, high=excluded.high,
           low=excluded.low, close=excluded.close, tick_volume=excluded.tick_volume, spread=excluded.spread,
           real_volume=excluded.real_volume, received_at_ms=excluded.received_at_ms
+        WHERE mt5_market_candles.open IS NOT excluded.open
+          OR mt5_market_candles.high IS NOT excluded.high
+          OR mt5_market_candles.low IS NOT excluded.low
+          OR mt5_market_candles.close IS NOT excluded.close
+          OR mt5_market_candles.tick_volume IS NOT excluded.tick_volume
+          OR mt5_market_candles.spread IS NOT excluded.spread
+          OR mt5_market_candles.real_volume IS NOT excluded.real_volume
       `).bind(symbol, timeframe, Math.floor(timeMs), open, high, low, close, tickVolume, spread, realVolume, Date.now()));
     }
     if (statements.length) await env.DB.batch(statements);
     candlesStored = statements.length;
   }
-  if (!quoteStored && candlesStored === 0) return json({ ok: false, error: "No market data was supplied." }, 400);
+  if ((body.quote === undefined || body.quote === null) && candlesStored === 0) return json({ ok: false, error: "No market data was supplied." }, 400);
   return json({ ok: true, symbol, brokerSymbol, quoteStored, candlesStored, receivedAt: new Date().toISOString() });
 }
 
@@ -1250,20 +1264,51 @@ async function handleMT5AccountIngest(request, env) {
         balance=excluded.balance, equity=excluded.equity, margin=excluded.margin, margin_free=excluded.margin_free,
         margin_level=excluded.margin_level, profit=excluded.profit, positions_count=excluded.positions_count,
         source_time_ms=excluded.source_time_ms, received_at_ms=excluded.received_at_ms, updated_at=excluded.updated_at`)
-      .bind(accountLogin, company, server, currency, leverage, balance, equity, margin, marginFree, marginLevel, profit, normalized.length, Math.floor(timestampMs), nowMs, now),
-    env.DB.prepare(`DELETE FROM mt5_open_positions WHERE account_login = ?`).bind(accountLogin)
+      .bind(accountLogin, company, server, currency, leverage, balance, equity, margin, marginFree, marginLevel, profit, normalized.length, Math.floor(timestampMs), nowMs, now)
   ];
+
+  // Upsert only changed position rows instead of deleting and recreating every
+  // open position on every account heartbeat. This substantially reduces D1 writes.
   for (const p of normalized) {
     statements.push(env.DB.prepare(`INSERT INTO mt5_open_positions
       (account_login, ticket, symbol, position_type, volume, price_open, price_current, stop_loss, take_profit, profit, swap, magic, position_time_ms, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(account_login, ticket) DO UPDATE SET
+        symbol=excluded.symbol, position_type=excluded.position_type, volume=excluded.volume,
+        price_open=excluded.price_open, price_current=excluded.price_current,
+        stop_loss=excluded.stop_loss, take_profit=excluded.take_profit,
+        profit=excluded.profit, swap=excluded.swap, magic=excluded.magic,
+        position_time_ms=excluded.position_time_ms, updated_at=excluded.updated_at
+      WHERE mt5_open_positions.symbol IS NOT excluded.symbol
+        OR mt5_open_positions.position_type IS NOT excluded.position_type
+        OR mt5_open_positions.volume IS NOT excluded.volume
+        OR mt5_open_positions.price_open IS NOT excluded.price_open
+        OR mt5_open_positions.price_current IS NOT excluded.price_current
+        OR mt5_open_positions.stop_loss IS NOT excluded.stop_loss
+        OR mt5_open_positions.take_profit IS NOT excluded.take_profit
+        OR mt5_open_positions.profit IS NOT excluded.profit
+        OR mt5_open_positions.swap IS NOT excluded.swap
+        OR mt5_open_positions.magic IS NOT excluded.magic
+        OR mt5_open_positions.position_time_ms IS NOT excluded.position_time_ms`)
       .bind(accountLogin, p.ticket, p.symbol, p.type, p.volume, p.priceOpen, p.priceCurrent, p.stopLoss, p.takeProfit, p.profit, p.swap, p.magic, p.timeMs, now));
   }
+
+  // Remove only positions that have actually closed. Keep the operation scoped
+  // to this configured account and avoid a delete-all/reinsert cycle.
+  if (normalized.length) {
+    const placeholders = normalized.map(() => '?').join(',');
+    statements.push(env.DB.prepare(`DELETE FROM mt5_open_positions
+      WHERE account_login = ? AND ticket NOT IN (${placeholders})`)
+      .bind(accountLogin, ...normalized.map(p => p.ticket)));
+  } else {
+    statements.push(env.DB.prepare(`DELETE FROM mt5_open_positions WHERE account_login = ?`).bind(accountLogin));
+  }
+
   try {
     await env.DB.batch(statements);
   } catch (error) {
     console.error("MT5 account snapshot storage failed:", error.message);
-    return json({ ok: false, error: "Unable to store MT5 account data. Apply the MT5 account-sync migration." }, 503);
+    return json({ ok: false, error: "Unable to store MT5 account data. Check Worker logs and D1 capacity." }, 503);
   }
   return json({ ok: true, accountLogin, environment: "demo", positionsStored: normalized.length, receivedAt: now });
 }
