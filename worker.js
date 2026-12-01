@@ -9332,18 +9332,54 @@ socket.send(JSON.stringify(payload));
 // Ignore failed sends on closing connections.
 }
 }
+async function streamOpenUpstreamWebSocket(url, provider, timeoutMs = 10000) {
+    let socket;
+    try {
+        // Cloudflare Workers supports outbound WebSocket connections through
+        // the WebSocket constructor. Fetch() only accepts HTTP(S) URLs.
+        socket = new WebSocket(url);
+    } catch (error) {
+        throw new Error(`${provider} WebSocket could not be created: ${String(error?.message || error).slice(0, 180)}`);
+    }
+
+    await new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (error) {
+                try { socket.close(1011, "Upstream connection failed"); } catch {}
+                reject(error);
+            } else {
+                resolve();
+            }
+        };
+        const timer = setTimeout(() => {
+            finish(new Error(`${provider} WebSocket connection timed out.`));
+        }, timeoutMs);
+
+        socket.addEventListener("open", () => finish(), { once: true });
+        socket.addEventListener("error", () => {
+            finish(new Error(`${provider} WebSocket connection failed.`));
+        }, { once: true });
+        socket.addEventListener("close", event => {
+            if (!settled) {
+                finish(new Error(`${provider} WebSocket closed before opening (${event.code || "unknown"}).`));
+            }
+        }, { once: true });
+    });
+
+    return socket;
+}
+
 async function streamConnectTwelveData(env, symbols) {
     const apiKey = String(env.TWELVE_DATA_API_KEY || "").trim();
     if (!apiKey) throw new Error("Twelve Data API key is not configured.");
     const providerSymbols = symbols.map(streamProviderSymbol);
     const websocketUrl = "wss://ws.twelvedata.com/v1/quotes/price" +
         `?apikey=${encodeURIComponent(apiKey)}`;
-    const response = await fetch(websocketUrl, { headers: { Upgrade: "websocket" } });
-    if (response.status !== 101 || !response.webSocket) {
-        throw new Error(`Twelve Data WebSocket handshake failed (${response.status}).`);
-    }
-    const socket = response.webSocket;
-    socket.accept();
+    const socket = await streamOpenUpstreamWebSocket(websocketUrl, "Twelve Data");
     socket.send(JSON.stringify({ action: "subscribe", params: { symbols: providerSymbols.join(",") } }));
     return { socket, provider: "twelve_data", symbols: providerSymbols };
 }
@@ -9351,14 +9387,8 @@ async function streamConnectTwelveData(env, symbols) {
 async function streamConnectFinnhub(env, symbols) {
     const token = String(env.FINNHUB_API_KEY || "").trim();
     if (!token) throw new Error("Finnhub WebSocket fallback is not configured.");
-    const response = await fetch(`wss://ws.finnhub.io?token=${encodeURIComponent(token)}`, {
-        headers: { Upgrade: "websocket" }
-    });
-    if (response.status !== 101 || !response.webSocket) {
-        throw new Error(`Finnhub WebSocket handshake failed (${response.status}).`);
-    }
-    const socket = response.webSocket;
-    socket.accept();
+    const websocketUrl = `wss://ws.finnhub.io/?token=${encodeURIComponent(token)}`;
+    const socket = await streamOpenUpstreamWebSocket(websocketUrl, "Finnhub");
     const providerSymbols = symbols.map(symbol => marketFinnhubSymbol(streamProviderSymbol(symbol)));
     for (const symbol of providerSymbols) socket.send(JSON.stringify({ type: "subscribe", symbol }));
     return { socket, provider: "finnhub", symbols: providerSymbols };
