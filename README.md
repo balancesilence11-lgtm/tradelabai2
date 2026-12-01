@@ -1,63 +1,27 @@
-# TradeLab AI — MT5 Demo Execution Bridge (Phase 2)
+# TradeLab AI — MT5 Demo Account Synchronization
 
-## Included changes
+This package contains only the files changed/added for the read-only MT5 account-sync phase.
 
-- `worker.js`: authenticated demo command queue, terminal polling, account-bound acknowledgement, stale-command expiry, and user command history endpoint.
-- `mt5/TradeLabDataBridge.mq5`: preserves existing quote/candle upload and adds an opt-in demo-only market-order command poller.
-- `migrations/20261201_mt5_execution_commands.sql`: D1 command queue schema.
-- `tests/mt5-execution-command-bridge.test.js`: Worker authentication, account binding, claim, and acknowledgement tests.
-
-## Safety defaults
-
-- `MT5_DEMO_EXECUTION_ENABLED` must be explicitly set to `true` before the authenticated user API will queue a command.
-- EA input `EnableDemoExecution` defaults to `false` and must be manually enabled on a DEMO account.
-- The Worker is bound to one configured `MT5_ACCOUNT_LOGIN`.
-- The terminal checks that its actual account login matches the Worker binding on every poll.
-- Only `US30` MARKET orders are accepted in this initial bridge; maximum volume is 0.10 lots.
-- Both stop-loss and take-profit are mandatory.
-- Commands expire if they remain unclaimed for more than two minutes.
-- If `OrderSend` has an ambiguous outcome, the terminal reports `SUBMISSION_UNKNOWN`; do not retry until the broker account has been reconciled.
-- Live-account execution is not implemented or enabled by this change.
+## Files
+- `worker.js` — complete replacement for the latest uploaded Worker (`worker(20261201-083318).js`).
+- `src/main.jsx` — complete replacement for the latest uploaded frontend (`main(20261201-083540).jsx`).
+- `mt5/TradeLabDataBridge.mq5` — updated read-only MT5 EA, version 1.10.
+- `migrations/20261201_mt5_account_sync.sql` — D1 schema for account snapshots and open positions.
 
 ## Deployment order
+1. Apply `migrations/20261201_mt5_account_sync.sql` to the existing `tradelab-ai-db` D1 database (the same database bound to Worker as `DB`).
+2. Replace the project `worker.js` with this package's `worker.js` and deploy the Worker.
+3. In Cloudflare Worker Variables, add `MT5_ACCOUNT_OWNER_EMAIL` as a text variable containing the exact email used to sign in to TradeLab AI. This restricts account-data retrieval to that signed-in user. Keep the existing `MT5_ACCOUNT_LOGIN` and `MT5_BRIDGE_TOKEN` settings.
+4. Replace `src/main.jsx` with this package's `src/main.jsx` and deploy the frontend.
+5. Open the updated `mt5/TradeLabDataBridge.mq5` in MetaEditor. The two endpoint inputs already point to the current TradeLab Worker. Paste the existing `MT5_BRIDGE_TOKEN` into `InpBridgeToken`; do not change either URL unless the Worker domain changes.
+6. Compile and attach the EA to the US30 chart. Allow the Worker HTTPS host in MT5 WebRequest settings. Keep the terminal logged in to the configured demo account.
 
-1. Apply the D1 schema before deploying the Worker:
+## What changes
+- The EA sends a separate account snapshot every 5 seconds and continues existing quote/candle uploads.
+- Worker validates bridge token, configured `MT5_ACCOUNT_LOGIN`, demo environment, timestamps, account values and positions.
+- The database stores the latest account snapshot and replaces the open-position snapshot on each successful upload.
+- The authenticated account-read route checks both paid-user authentication and `MT5_ACCOUNT_OWNER_EMAIL`; the existing Account Overview polls it every 5 seconds.
+- Account page shows balance, equity, floating P/L, used/free margin, leverage, last sync, and open positions.
 
-   `npx wrangler d1 execute tradelab-ai-db --remote --file=migrations/20261201_mt5_execution_commands.sql`
-
-2. Confirm the existing `MT5_BRIDGE_TOKEN` Worker secret is configured. Use the same secret in the MT5 EA input `BridgeToken`.
-3. Configure `MT5_ACCOUNT_LOGIN` as a Worker secret containing the numeric DEMO account login. Do not use a live account login.
-4. Deploy the updated `worker.js`.
-5. In MT5, compile `mt5/TradeLabDataBridge.mq5` in MetaEditor. Add the Worker HTTPS origin to **Tools → Options → Expert Advisors → Allow WebRequest for listed URL**.
-6. Set the EA URLs to the deployed Worker endpoints. Keep `EnableDemoExecution=false` for the first connection check.
-7. Verify market-data upload and authenticated polling on the configured DEMO account. Only after the EA compiles and account binding is confirmed should `MT5_DEMO_EXECUTION_ENABLED=true` be enabled in Worker configuration and `EnableDemoExecution=true` be enabled in the EA.
-
-## API contract
-
-- User-authenticated queue: `POST /api/mt5/execution/commands`
-- User-authenticated history: `GET /api/mt5/execution/commands?limit=20`
-- Terminal poll: `GET /api/mt5/execution/poll?accountLogin=<demo-login>` with `Authorization: Bearer <MT5_BRIDGE_TOKEN>`
-- Terminal acknowledgement: `POST /api/mt5/execution/ack` with the same bearer token and account login.
-
-The user queue endpoint requires the normal authenticated paid-user session. Example POST body:
-
-```json
-{
-  "environment": "demo",
-  "symbol": "US30",
-  "side": "BUY",
-  "orderType": "MARKET",
-  "quantity": 0.01,
-  "stopLoss": 41900,
-  "takeProfit": 42200,
-  "clientOrderId": "tl_order_20261201_001"
-}
-```
-
-The order is not considered broker-accepted until the terminal returns an acknowledgement containing the MT5 broker order ID. This phase does not yet connect the React Trading Terminal order form to this endpoint or reconcile later position/close events; those are subsequent integration tasks.
-
-## Verification performed here
-
-- `node --check worker.js`: passed.
-- `npm test`: 150 passed, 0 failed.
-- MT5 `.mq5` compilation and live terminal integration cannot be verified in this environment; compile and demo-account testing are required before enabling the two opt-in switches.
+## Safety
+This EA is read-only. It contains no `OrderSend`, `CTrade`, execution polling, or order acknowledgement logic. It does not open, modify or close positions. MT5 account sync refuses non-demo account modes. Existing Worker demo-execution routes are unchanged and remain governed by their existing independent feature gate; this release does not enable them.
