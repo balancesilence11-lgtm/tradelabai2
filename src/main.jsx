@@ -3496,31 +3496,70 @@ function BrokerConnectionsPage() {
 function AccountOverviewPage({ trades = [] }) {
   const [accountName, setAccountName] = useState(() => localStorage.getItem('tradelab_account_label') || 'Trader Account');
   const [saved, setSaved] = useState(false);
-  const demoBalance = 10000;
+  const [mt5, setMt5] = useState({ loading:true, connected:false, stale:false, account:null, positions:[], lastSync:null, error:'' });
   const openCount = trades.filter(t => /OPEN/i.test(t.status || '')).length;
   const closedCount = trades.filter(t => /CLOSED/i.test(t.status || '')).length;
   function saveLabel() { localStorage.setItem('tradelab_account_label', accountName.trim() || 'Trader Account'); setSaved(true); }
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      try {
+        const response = await fetch('/api/mt5/account', { credentials:'include', cache:'no-store' });
+        const data = await response.json();
+        if (!response.ok || data.ok === false) throw new Error(data.error || 'Unable to retrieve MT5 account data.');
+        if (active) setMt5({ loading:false, connected:!!data.connected, stale:!!data.stale, account:data.account || null, positions:Array.isArray(data.positions)?data.positions:[], lastSync:data.lastSync || null, error:'' });
+      } catch (error) {
+        if (active) setMt5(previous => ({...previous,loading:false,connected:false,error:error.message || 'MT5 account data unavailable.'}));
+      }
+    };
+    load();
+    const timer = window.setInterval(load, 5000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
+  const account = mt5.account;
+  const currency = account?.currency || 'USD';
+  const money = value => value == null || !Number.isFinite(Number(value)) ? '—' : `${currency} ${Number(value).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}`;
+  const price = value => value == null || !Number.isFinite(Number(value)) ? '—' : Number(value).toLocaleString(undefined,{maximumFractionDigits:5});
+  const lastSyncLabel = mt5.lastSync ? new Date(mt5.lastSync).toLocaleString() : 'Not received yet';
   return <>
-    <div className="welcome"><div><h1>Account Overview</h1><div className="muted">A summary of this browser's TradeLab demo workspace.</div></div><div className="demo-badge">● PAPER / DEMO ACCOUNT</div></div>
+    <div className="welcome"><div><h1>Account Overview</h1><div className="muted">Read-only MT5 demo account synchronization and TradeLab workspace activity.</div></div><div className="demo-badge">● DEMO ACCOUNT · READ ONLY</div></div>
+    <div className="card" style={{marginBottom:18,borderColor:mt5.connected?'#176c60':mt5.stale?'#8a6727':'#5b4520'}}>
+      <div className="card-heading"><h3>MT5 broker account</h3><span className={mt5.connected?'tag':'demo-badge'}>{mt5.loading?'CONNECTING':mt5.connected?'● CONNECTED':mt5.stale?'● STALE':'● NOT CONNECTED'}</span></div>
+      {mt5.loading && !account ? <p className="muted">Retrieving the latest MT5 demo account snapshot…</p> : account ? <>
+        <div className="signal"><span>Account login</span><strong>{account.login}</strong></div>
+        <div className="signal"><span>Broker / server</span><strong>{account.company} · {account.server}</strong></div>
+        <div className="signal"><span>Environment</span><strong>DEMO · Read only</strong></div>
+        <div className="signal"><span>Last synchronization</span><strong>{lastSyncLabel}</strong></div>
+        {mt5.stale && <p className="negative" role="status">MT5 data is stale. Check that the TradeLab read-only EA is running in the demo terminal.</p>}
+      </> : <p className="muted">{mt5.error || 'No MT5 account snapshot has been received yet. Apply the account-sync database migration and attach the updated read-only EA to your MT5 demo terminal.'}</p>}
+    </div>
     <div className="stats-grid">
-      <div className="card"><div className="stat-label">Starting demo balance</div><div className="stat-value">$10,000.00</div><div className="muted">Virtual funds only</div></div>
-      <div className="card"><div className="stat-label">Estimated account equity</div><div className="stat-value">$10,000.00</div><div className="muted">No broker balance connected</div></div>
-      <div className="card"><div className="stat-label">Open demo orders</div><div className="stat-value">{openCount}</div><div className="muted">Orders in this app session</div></div>
-      <div className="card"><div className="stat-label">Closed demo trades</div><div className="stat-value">{closedCount}</div><div className="muted">Recorded in current session</div></div>
+      <div className="card"><div className="stat-label">MT5 account balance</div><div className="stat-value">{account?money(account.balance):'—'}</div><div className="muted">Broker-reported demo balance</div></div>
+      <div className="card"><div className="stat-label">MT5 account equity</div><div className="stat-value">{account?money(account.equity):'—'}</div><div className="muted">Includes floating P/L</div></div>
+      <div className="card"><div className="stat-label">Floating P/L</div><div className="stat-value" style={{color:Number(account?.profit||0)>=0?'#21d6a0':'#fb7185'}}>{account?money(account.profit):'—'}</div><div className="muted">Broker-reported open P/L</div></div>
+      <div className="card"><div className="stat-label">Free margin</div><div className="stat-value">{account?money(account.marginFree):'—'}</div><div className="muted">Margin level: {account?`${Number(account.marginLevel).toFixed(2)}%`:'—'}</div></div>
     </div>
     <div className="dashboard-grid">
+      <div className="card"><div className="card-heading"><h3>Account metrics</h3><span className="tag">LIVE DEMO SNAPSHOT</span></div>
+        <div className="signal"><span>Used margin</span><strong>{account?money(account.margin):'—'}</strong></div>
+        <div className="signal"><span>Leverage</span><strong>{account?`1:${Number(account.leverage).toLocaleString()}`:'—'}</strong></div>
+        <div className="signal"><span>Open broker positions</span><strong>{account?account.positionsCount:0}</strong></div>
+        <div className="signal"><span>Broker currency</span><strong>{account?.currency || '—'}</strong></div>
+      </div>
       <div className="card"><div className="card-heading"><h3>Account profile</h3><span className="tag">LOCAL PROFILE</span></div>
         <div className="field"><label>Account display name</label><input value={accountName} onChange={e=>{setAccountName(e.target.value);setSaved(false);}} maxLength="40"/></div>
         <button className="execute-btn" onClick={saveLabel}>Save display name</button>{saved&&<p className="muted" role="status">Display name saved in this browser.</p>}
-      </div>
-      <div className="card"><div className="card-heading"><h3>Account connectivity</h3></div>
-        <div className="signal"><span>Account type</span><strong>Demo / paper</strong></div><div className="signal"><span>Broker connection</span><strong>Not connected</strong></div><div className="signal"><span>Live execution</span><strong className="negative">Disabled</strong></div><div className="signal"><span>Account currency</span><strong>USD (illustrative)</strong></div>
+        <p className="muted" style={{marginTop:12}}>TradeLab reads account information and open positions only. It does not send, modify or close broker orders.</p>
       </div>
     </div>
-    <div className="card"><div className="card-heading"><h3>Account activity</h3><span className="muted">{trades.length} session orders</span></div>
+    <div className="card" style={{marginBottom:18}}><div className="card-heading"><h3>MT5 open positions</h3><span className="muted">{mt5.positions.length} broker positions · refreshes every 5 seconds</span></div>
+      <div className="table-wrap"><table><thead><tr><th>Ticket</th><th>Symbol</th><th>Type</th><th>Volume</th><th>Open price</th><th>Current price</th><th>Stop loss</th><th>Take profit</th><th>Floating P/L</th><th>Swap</th></tr></thead><tbody>{mt5.positions.length===0?<tr><td colSpan="10" className="empty">{account?'No open MT5 positions.':'Waiting for the first MT5 account snapshot.'}</td></tr>:mt5.positions.map(p=><tr key={p.ticket}><td>{p.ticket}</td><td>{p.symbol}</td><td>{p.type}</td><td>{Number(p.volume).toFixed(2)}</td><td>{price(p.priceOpen)}</td><td>{price(p.priceCurrent)}</td><td>{Number(p.stopLoss)>0?price(p.stopLoss):'—'}</td><td>{Number(p.takeProfit)>0?price(p.takeProfit):'—'}</td><td className={Number(p.profit)>=0?'positive':'negative'}>{money(p.profit)}</td><td>{money(p.swap)}</td></tr>)}</tbody></table></div>
+    </div>
+    <div className="card"><div className="card-heading"><h3>TradeLab session activity</h3><span className="muted">{trades.length} local demo orders</span></div>
+      <div className="stats-grid" style={{marginBottom:0}}><div><div className="stat-label">Open app orders</div><div className="stat-value">{openCount}</div></div><div><div className="stat-label">Closed app trades</div><div className="stat-value">{closedCount}</div></div></div>
       <div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Direction</th><th>Volume</th><th>Type</th><th>Time</th><th>Status</th></tr></thead><tbody>{trades.length===0?<tr><td colSpan="6" className="empty">No orders recorded in this session.</td></tr>:trades.map(t=><tr key={t.id}><td>{t.symbol}</td><td>{t.direction}</td><td>{t.lot}</td><td>{t.type}</td><td>{t.time}</td><td>{t.status}</td></tr>)}</tbody></table></div>
     </div>
-    <div className="card" style={{marginTop:18,borderColor:'#5b4520'}}><p className="muted" style={{lineHeight:1.7,margin:0}}>This is an application-level demo overview, not a verified brokerage statement. Balance, margin, equity, deposits, withdrawals and realised P/L will only become authoritative after a secure broker/account backend is integrated.</p></div>
+    <div className="card" style={{marginTop:18,borderColor:'#5b4520'}}><p className="muted" style={{lineHeight:1.7,margin:0}}>MT5 values are broker-reported demo account data and are shown as received. Synchronization is read-only. TradeLab does not execute trades, alter positions or manage stops through this connection.</p></div>
   </>;
 }
 
