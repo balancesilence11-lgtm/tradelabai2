@@ -1,44 +1,42 @@
-TRADELAB AI — MT5 DEMO EXECUTION INTEGRATION
-Release contents: updated Worker, updated React entry point, MT5 EA v1.20, migration reference, and bridge tests.
+TRADELAB AI — PHASE 10: D1 WRITE OPTIMIZATION
+Release: MT5 bridge write-optimized Worker + MT5 EA v1.21
 
-SCOPE / SAFETY
-- DEMO ACCOUNT ONLY. No real-money execution is supported by this bridge.
-- Initial instrument: US30 only.
-- Order type: MARKET only.
-- Maximum volume: 0.10 lots.
-- Stop-loss and take-profit are mandatory.
-- Worker execution flag defaults OFF unless explicitly configured.
-- EA input EnableDemoExecution defaults false.
-- The Worker restricts execution history and command submission to MT5_ACCOUNT_OWNER_EMAIL.
-- An ACCEPTED acknowledgement means MT5 reported a successful broker retcode; it is not a guarantee of final fill price.
-- SUBMISSION_UNKNOWN must be reconciled in MT5 before any retry. Never blindly resubmit.
+PURPOSE
+Reduce Cloudflare D1 row writes caused by frequent MT5 quote updates, repeated candle-history uploads, and delete/reinsert account-position synchronization.
 
-FILES
-1. worker.js — replace the current Cloudflare Worker entry point.
-2. src/main.jsx — replace the current React entry point.
-3. mt5/TradeLabDataBridge.mq5 — import/compile in MetaEditor as an Expert Advisor.
-4. migrations/20261201_mt5_account_and_execution.sql — reference migration. The user has already executed this migration successfully; do not rerun unless needed. It uses IF NOT EXISTS.
-5. tests/mt5-execution-command-bridge.test.js — Worker bridge tests.
+FILES IN THIS UPDATE
+1. worker.js — complete replacement Worker, based on the latest consolidated MT5 execution Worker package. Existing routes and the MT5 execution owner restriction are preserved.
+2. mt5/TradeLabDataBridge.mq5 — complete replacement EA v1.21.
 
-DEPLOYMENT ORDER
-1. Commit worker.js and src/main.jsx to the existing repository paths. Do not replace unrelated project files.
-2. Keep Cloudflare secret MT5_BRIDGE_TOKEN unchanged and keep MT5_ACCOUNT_LOGIN unchanged.
-3. Confirm MT5_ACCOUNT_OWNER_EMAIL is set to the exact email address of the authorized TradeLab account.
-4. Set Worker variable MT5_DEMO_EXECUTION_ENABLED to false (or leave it unset) for the initial deployment.
-5. Deploy the Worker and frontend.
-6. Import the EA into MetaEditor, compile it, and confirm 0 errors. Add the Worker HTTPS host to MT5 Tools > Options > Expert Advisors > Allow WebRequest for listed URL.
-7. Attach the EA to the configured DEMO account and US30 chart. Keep EA input EnableDemoExecution=false during connection verification. Confirm quotes and account snapshots continue updating.
-8. Verify the MT5 Execution page loads and shows command history. With Worker flag OFF, a test submit must be rejected with the explicit disabled message; do not interpret that as an execution test.
+KEY CHANGES
+- MT5 quotes default to one upload every 10 seconds instead of every second.
+- MT5 account snapshots default to one upload every 30 seconds instead of every 5 seconds.
+- EA timer runs every 5 seconds, which also reduces unnecessary execution-poll requests.
+- Historical candles are uploaded once per timeframe. When a new bar opens, only that new candle is uploaded; the full 250-bar history is no longer resent at every bar transition.
+- The currently forming candle is refreshed at most once per minute.
+- Worker rejects duplicate quote writes within an 8-second source-time window while still returning a successful response to the EA.
+- Candle UPSERTs update existing rows only when OHLC/volume/spread values actually change.
+- Account synchronization upserts open positions by ticket and updates only changed position rows. It no longer deletes and reinserts every open position on every heartbeat. Positions that have closed are removed separately.
+- No new D1 migration is required. Existing MT5 account and execution tables are retained.
 
-CONTROLLED DEMO ACTIVATION (ONLY AFTER THE ABOVE CHECKS)
-9. Confirm the terminal is logged into the exact demo account matching MT5_ACCOUNT_LOGIN and the account owner email is correct.
-10. Set Worker variable MT5_DEMO_EXECUTION_ENABLED=true and deploy/restart the Worker.
-11. In EA inputs, set EnableDemoExecution=true, confirm the terminal account is DEMO, and allow Algo Trading. Never do this on a real account.
-12. Start with the minimum broker-permitted volume (the app defaults to 0.01 lots), with valid US30 stop-loss and take-profit prices. Submit only one controlled demo order.
-13. Confirm the sequence in the UI: QUEUED -> CLAIMED -> ACCEPTED or REJECTED. Confirm the resulting order/position in MT5 Trade tab and account snapshot. If status is SUBMISSION_UNKNOWN, stop and manually reconcile the broker terminal before taking any further action.
-14. To stop new orders immediately, set Worker variable MT5_DEMO_EXECUTION_ENABLED=false and redeploy; also set EA EnableDemoExecution=false and remove/disable Algo Trading. Already submitted broker orders are not automatically cancelled.
+DEPLOYMENT
+1. Do not re-run the account/execution SQL migration. It has already been successfully applied.
+2. Replace the existing Cloudflare Worker entry file with worker.js and deploy it.
+3. Import mt5/TradeLabDataBridge.mq5 into MetaEditor and compile. Confirm 0 errors before attaching it.
+4. Keep the existing MT5_BRIDGE_TOKEN, MT5_ACCOUNT_LOGIN, and MT5_ACCOUNT_OWNER_EMAIL settings unchanged.
+5. Keep MT5_DEMO_EXECUTION_ENABLED=false and EA EnableDemoExecution=false during data-ingestion verification.
+6. Once the D1 daily quota resets, attach the EA to the configured DEMO account and US30 chart.
+7. Confirm quote timestamps, candle updates, account snapshots, and open positions update successfully.
+
+EA INPUT DEFAULTS
+- InpQuoteIntervalSeconds = 10
+- InpAccountSyncIntervalSeconds = 30
+- Timer = 5 seconds
+- InpHistoryBars remains 250 (initial upload only per timeframe)
 
 IMPORTANT
-- The Worker and frontend changes are prepared from the latest supplied files; they have not been deployed by this package creation.
-- React JSX transpile parsing and Worker JavaScript syntax checks are run separately before release. MetaEditor compilation and live demo order verification must be performed in the user's MT5 environment.
-- This is a controlled demo bridge, not a complete general-purpose execution engine. It does not support pending orders, multiple MT5 accounts, partial-fill lifecycle management, order modification/cancellation, or automatic reconciliation of unknown submissions.
+- The current Cloudflare D1 Free daily row-write quota has already been exhausted. Deploying the optimization does not restore today's quota; ingestion may continue failing until the next UTC daily reset or until the plan quota is increased.
+- For Kenya (EAT, UTC+3), midnight UTC is 03:00 EAT.
+- Pause the EA until the reset/deployment is complete to avoid repeated failed requests.
+- This update does not enable real-money trading. Keep execution disabled until controlled demo testing is completed.
+- Worker JavaScript syntax and SQL behavior were checked in the build environment. MetaEditor compilation and live MT5 end-to-end verification must be completed in the user's environment.
