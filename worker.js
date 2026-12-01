@@ -1157,6 +1157,157 @@ async function handleMT5BridgeIngest(request, env) {
 }
 
 /* =========================================
+MT5 DEMO ACCOUNT SNAPSHOT BRIDGE (READ ONLY)
+========================================= */
+function mt5AccountBridgeToken(request, env) {
+  const configured = String(env.MT5_BRIDGE_TOKEN || "").trim();
+  const supplied = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  return Boolean(configured && constantTimeEqual(supplied, configured));
+}
+
+async function handleMT5AccountIngest(request, env) {
+  if (request.method !== "POST") return json({ ok: false, error: "Method not allowed." }, 405, { Allow: "POST" });
+  if (!mt5AccountBridgeToken(request, env)) return json({ ok: false, error: "Unauthorized MT5 terminal." }, 401);
+  if (!env.DB) return json({ ok: false, error: "Database unavailable." }, 503);
+  const configuredLogin = String(env.MT5_ACCOUNT_LOGIN || "").trim();
+  if (!/^[0-9]{1,32}$/.test(configuredLogin)) return json({ ok: false, error: "MT5_ACCOUNT_LOGIN is not configured." }, 503);
+
+  let body;
+  try { body = await readJsonLimited(request, 160000); }
+  catch { return json({ ok: false, error: "Invalid MT5 account snapshot payload." }, 400); }
+  const accountLogin = String(body.accountLogin || "").trim();
+  const environment = String(body.environment || "").toLowerCase();
+  const timestampMs = Number(body.timestampMs);
+  const account = body.account;
+  const positions = body.positions;
+  if (accountLogin !== configuredLogin) return json({ ok: false, error: "Terminal account does not match the configured MT5 account." }, 403);
+  if (environment !== "demo") return json({ ok: false, error: "Only MT5 demo account snapshots are accepted." }, 422);
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0 || timestampMs > Date.now() + 30000 || Date.now() - timestampMs > 120000) {
+    return json({ ok: false, error: "Account snapshot timestamp is invalid or too old." }, 422);
+  }
+  if (!account || typeof account !== "object" || Array.isArray(account) || !Array.isArray(positions) || positions.length > 200) {
+    return json({ ok: false, error: "Account details or open-position list is invalid." }, 422);
+  }
+  const currency = String(account.currency || "").trim().toUpperCase();
+  const company = String(account.company || "").trim().slice(0, 100);
+  const server = String(account.server || "").trim().slice(0, 100);
+  const leverage = Number(account.leverage);
+  const balance = Number(account.balance);
+  const equity = Number(account.equity);
+  const margin = Number(account.margin);
+  const marginFree = Number(account.marginFree);
+  const marginLevel = Number(account.marginLevel);
+  const profit = Number(account.profit);
+  if (!/^[A-Z0-9]{3,8}$/.test(currency) || !company || !server ||
+      !Number.isInteger(leverage) || leverage < 1 || leverage > 100000 ||
+      ![balance, equity, margin, marginFree, marginLevel, profit].every(Number.isFinite) ||
+      balance < 0 || margin < 0 ||
+      Math.max(Math.abs(balance), Math.abs(equity), Math.abs(margin), Math.abs(marginFree), Math.abs(profit)) > 1e12) {
+    return json({ ok: false, error: "MT5 account values failed validation." }, 422);
+  }
+
+  const normalized = [];
+  const seenTickets = new Set();
+  for (const p of positions) {
+    const ticket = String(p?.ticket ?? "").trim();
+    const symbol = String(p?.symbol || "").trim();
+    const type = String(p?.type || "").toUpperCase();
+    const volume = Number(p?.volume);
+    const priceOpen = Number(p?.priceOpen);
+    const priceCurrent = Number(p?.priceCurrent);
+    const stopLoss = Number(p?.stopLoss ?? 0);
+    const takeProfit = Number(p?.takeProfit ?? 0);
+    const positionProfit = Number(p?.profit);
+    const swap = Number(p?.swap ?? 0);
+    const magic = String(p?.magic ?? "0").trim();
+    const positionTimeMs = Number(p?.timeMs);
+    if (!/^[0-9]{1,24}$/.test(ticket) || seenTickets.has(ticket) || !symbol || symbol.length > 32 ||
+        !["BUY", "SELL"].includes(type) ||
+        ![volume, priceOpen, priceCurrent, stopLoss, takeProfit, positionProfit, swap, positionTimeMs].every(Number.isFinite) ||
+        volume <= 0 || volume > 1000 || priceOpen <= 0 || priceCurrent <= 0 || stopLoss < 0 || takeProfit < 0 ||
+        positionTimeMs <= 0 || positionTimeMs > Date.now() + 86400000 ||
+        Math.max(Math.abs(positionProfit), Math.abs(swap), priceOpen, priceCurrent) > 1e12 ||
+        !/^-?[0-9]{1,24}$/.test(magic)) {
+      return json({ ok: false, error: "An MT5 open position failed validation." }, 422);
+    }
+    seenTickets.add(ticket);
+    normalized.push({ ticket, symbol, type, volume, priceOpen, priceCurrent, stopLoss, takeProfit, profit: positionProfit, swap, magic, timeMs: Math.floor(positionTimeMs) });
+  }
+
+  const existing = await env.DB.prepare(`SELECT source_time_ms FROM mt5_account_snapshots WHERE account_login = ? LIMIT 1`).bind(accountLogin).first();
+  if (existing && Number(existing.source_time_ms) > Math.floor(timestampMs)) {
+    return json({ ok: false, error: "An older MT5 account snapshot was rejected." }, 409);
+  }
+
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const statements = [
+    env.DB.prepare(`INSERT INTO mt5_account_snapshots
+      (account_login, environment, broker_company, broker_server, currency, leverage, balance, equity, margin, margin_free, margin_level, profit, positions_count, source_time_ms, received_at_ms, updated_at)
+      VALUES (?, 'demo', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(account_login) DO UPDATE SET environment='demo', broker_company=excluded.broker_company,
+        broker_server=excluded.broker_server, currency=excluded.currency, leverage=excluded.leverage,
+        balance=excluded.balance, equity=excluded.equity, margin=excluded.margin, margin_free=excluded.margin_free,
+        margin_level=excluded.margin_level, profit=excluded.profit, positions_count=excluded.positions_count,
+        source_time_ms=excluded.source_time_ms, received_at_ms=excluded.received_at_ms, updated_at=excluded.updated_at`)
+      .bind(accountLogin, company, server, currency, leverage, balance, equity, margin, marginFree, marginLevel, profit, normalized.length, Math.floor(timestampMs), nowMs, now),
+    env.DB.prepare(`DELETE FROM mt5_open_positions WHERE account_login = ?`).bind(accountLogin)
+  ];
+  for (const p of normalized) {
+    statements.push(env.DB.prepare(`INSERT INTO mt5_open_positions
+      (account_login, ticket, symbol, position_type, volume, price_open, price_current, stop_loss, take_profit, profit, swap, magic, position_time_ms, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(accountLogin, p.ticket, p.symbol, p.type, p.volume, p.priceOpen, p.priceCurrent, p.stopLoss, p.takeProfit, p.profit, p.swap, p.magic, p.timeMs, now));
+  }
+  try {
+    await env.DB.batch(statements);
+  } catch (error) {
+    console.error("MT5 account snapshot storage failed:", error.message);
+    return json({ ok: false, error: "Unable to store MT5 account data. Apply the MT5 account-sync migration." }, 503);
+  }
+  return json({ ok: true, accountLogin, environment: "demo", positionsStored: normalized.length, receivedAt: now });
+}
+
+async function handleMT5AccountRead(request, env, user) {
+  if (request.method !== "GET") return json({ ok: false, error: "Method not allowed." }, 405, { Allow: "GET" });
+  if (!env.DB) return json({ ok: false, error: "Database unavailable." }, 503);
+  const accountLogin = String(env.MT5_ACCOUNT_LOGIN || "").trim();
+  if (!/^[0-9]{1,32}$/.test(accountLogin)) return json({ ok: false, error: "MT5_ACCOUNT_LOGIN is not configured." }, 503);
+  const ownerEmail = String(env.MT5_ACCOUNT_OWNER_EMAIL || "").trim().toLowerCase();
+  if (!ownerEmail) return json({ ok: false, error: "MT5_ACCOUNT_OWNER_EMAIL is not configured." }, 503);
+  if (!user?.email || String(user.email).trim().toLowerCase() !== ownerEmail) {
+    return json({ ok: false, error: "This MT5 account is not assigned to the signed-in TradeLab user." }, 403);
+  }
+  try {
+    const row = await env.DB.prepare(`SELECT account_login, environment, broker_company, broker_server, currency, leverage,
+      balance, equity, margin, margin_free, margin_level, profit, positions_count, source_time_ms, received_at_ms, updated_at
+      FROM mt5_account_snapshots WHERE account_login = ? LIMIT 1`).bind(accountLogin).first();
+    if (!row) return json({ ok: true, connected: false, account: null, positions: [], lastSync: null });
+    const result = await env.DB.prepare(`SELECT ticket, symbol, position_type, volume, price_open, price_current,
+      stop_loss, take_profit, profit, swap, magic, position_time_ms
+      FROM mt5_open_positions WHERE account_login = ? ORDER BY position_time_ms DESC LIMIT 200`).bind(accountLogin).all();
+    const positions = (result.results || []).map(p => ({
+      ticket: String(p.ticket), symbol: p.symbol, type: p.position_type, volume: Number(p.volume),
+      priceOpen: Number(p.price_open), priceCurrent: Number(p.price_current), stopLoss: Number(p.stop_loss),
+      takeProfit: Number(p.take_profit), profit: Number(p.profit), swap: Number(p.swap), magic: String(p.magic),
+      time: new Date(Number(p.position_time_ms)).toISOString()
+    }));
+    const ageMs = Math.max(0, Date.now() - Number(row.received_at_ms));
+    const account = {
+      login: String(row.account_login), environment: row.environment, company: row.broker_company, server: row.broker_server,
+      currency: row.currency, leverage: Number(row.leverage), balance: Number(row.balance), equity: Number(row.equity),
+      margin: Number(row.margin), marginFree: Number(row.margin_free), marginLevel: Number(row.margin_level),
+      profit: Number(row.profit), positionsCount: Number(row.positions_count)
+    };
+    return json({ ok: true, connected: ageMs <= 30000, stale: ageMs > 30000, ageMs, account, positions,
+      lastSync: row.updated_at, sourceTime: new Date(Number(row.source_time_ms)).toISOString() });
+  } catch (error) {
+    console.error("MT5 account read failed:", error.message);
+    return json({ ok: false, error: "MT5 account-sync tables are unavailable. Apply the MT5 account-sync migration." }, 503);
+  }
+}
+
+/* =========================================
 MT5 DEMO EXECUTION COMMAND BRIDGE
 ========================================= */
 function mt5ExecutionToken(request, env) {
@@ -10279,6 +10430,7 @@ async function routeRequest(request, env, ctx) {
     const originExempt = path === "/api/billing/webhook" ||
       path === "/api/flutterwave/webhook" ||
       path === "/api/mt5/bridge/ingest" ||
+      path === "/api/mt5/account/ingest" ||
       path === "/api/mt5/execution/poll" ||
       path === "/api/mt5/execution/ack";
     if (path.startsWith("/api/") && !originExempt &&
@@ -10302,6 +10454,9 @@ async function routeRequest(request, env, ctx) {
 
     if (path === "/api/mt5/bridge/ingest") {
       return await handleMT5BridgeIngest(request, env);
+    }
+    if (path === "/api/mt5/account/ingest") {
+      return await handleMT5AccountIngest(request, env);
     }
     if (path === "/api/mt5/execution/poll") {
       return await handleMT5ExecutionPoll(request, env);
@@ -10332,6 +10487,9 @@ async function routeRequest(request, env, ctx) {
 
       if (path === "/api/mt5/execution/commands") {
         return await handleMT5ExecutionUserRoute(request, env, user, url);
+      }
+      if (path === "/api/mt5/account") {
+        return await handleMT5AccountRead(request, env, user);
       }
 
       // Market intelligence is a protected API and runs only after authentication.
