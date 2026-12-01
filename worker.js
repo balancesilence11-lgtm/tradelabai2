@@ -653,7 +653,52 @@ paymentRequired: !entitlement.active,
       ? "Your TradeLab AI subscription is active."
       : "An active hourly subscription is required to use paid features."
 };
-}/* =========================================
+}
+/* =========================================
+BILLING TRANSACTION HISTORY
+========================================= */
+async function getBillingTransactions(request, env, user) {
+  if (!env.DB) {
+    console.error("Billing transactions unavailable: D1 binding DB is missing.");
+    return json({ ok: false, error: "Billing database is unavailable." }, 503);
+  }
+
+  const url = new URL(request.url);
+  const requestedLimit = Number.parseInt(url.searchParams.get("limit") || "10", 10);
+  const limit = Number.isFinite(requestedLimit)
+    ? Math.min(50, Math.max(1, requestedLimit))
+    : 10;
+
+  const result = await env.DB.prepare(`
+    SELECT
+      id,
+      provider,
+      amount_minor,
+      currency,
+      status,
+      description,
+      paid_at,
+      created_at
+    FROM payment_transactions
+    WHERE user_id = ?
+    ORDER BY COALESCE(paid_at, created_at) DESC, created_at DESC
+    LIMIT ?
+  `).bind(user.id, limit).all();
+
+  const transactions = (result?.results || []).map((row) => ({
+    id: row.id,
+    provider: row.provider,
+    amount: Number(row.amount_minor || 0) / 100,
+    currency: row.currency || BILLING_CURRENCY,
+    status: row.status,
+    description: row.description || "Subscription payment",
+    paidAt: row.paid_at || null,
+    createdAt: row.created_at || null
+  }));
+
+  return json({ ok: true, transactions, count: transactions.length, limit });
+}
+/* =========================================
 FLUTTERWAVE WEBHOOK AND VERIFICATION
 ========================================= */
 function constantTimeStringEqual(a, b) {
