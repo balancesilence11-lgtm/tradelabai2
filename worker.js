@@ -1318,6 +1318,12 @@ function mt5ExecutionToken(request, env) {
 
 async function handleMT5ExecutionUserRoute(request, env, user, url) {
   if (!env.DB) return json({ ok: false, error: "Database unavailable." }, 503);
+  // A single configured MT5 terminal must never be exposed to every paid user.
+  const ownerEmail = String(env.MT5_ACCOUNT_OWNER_EMAIL || "").trim().toLowerCase();
+  if (!ownerEmail) return json({ ok: false, error: "MT5_ACCOUNT_OWNER_EMAIL is not configured." }, 503);
+  if (!user?.email || String(user.email).trim().toLowerCase() !== ownerEmail) {
+    return json({ ok: false, error: "This MT5 account is not assigned to the signed-in TradeLab user." }, 403);
+  }
   if (request.method === "POST") {
     if (String(env.MT5_DEMO_EXECUTION_ENABLED || "").toLowerCase() !== "true") {
       return json({ ok: false, error: "MT5 demo execution is not enabled in Worker configuration." }, 403);
