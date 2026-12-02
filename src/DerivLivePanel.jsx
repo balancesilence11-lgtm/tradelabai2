@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import DerivClient from "./derivClient";
 import DigitMatchPredictor from "./digitMatchPredictor";
 import DerivBotBuilder from "./DerivBotBuilder";
+import CTraderReadOnlyPanel from "./CTraderReadOnlyPanel";
 
 const MAX_STAKE = 10;
 
@@ -545,6 +546,7 @@ function DerivLivePanel() {
 
   return (
     <div className="tradelab-digit-workspace" style={panelStyle}>
+      <CTraderReadOnlyPanel />
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
         <div>
           <h2 style={{ margin: 0 }}>Deriv Live Trading</h2>
