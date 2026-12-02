@@ -3587,7 +3587,7 @@ async function ctraderGetValidAccessToken(env, userId) {
   const refreshUrl = new URL(CTRADER_TOKEN_URL);
   refreshUrl.searchParams.set("grant_type", "refresh_token");
   refreshUrl.searchParams.set("refresh_token", refreshToken);
-  refreshUrl.searchParams.set("client_id", String(env.CTRADER_CLIENT_ID || ""));
+  refreshUrl.searchParams.set("client_id", String(env.CTRADER_CLIENT_ID || "").trim());
   refreshUrl.searchParams.set("client_secret", String(env.CTRADER_CLIENT_SECRET || ""));
   const response = await fetch(refreshUrl.toString(), { method: "POST", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(12000) });
   const data = await response.json().catch(() => ({}));
@@ -3639,7 +3639,7 @@ async function ctraderReadOnlySocketSync(env, accessToken) {
   };
   try {
     await opened;
-    await send(2100, { clientId: String(env.CTRADER_CLIENT_ID), clientSecret: String(env.CTRADER_CLIENT_SECRET) }, 2101);
+    await send(2100, { clientId: String(env.CTRADER_CLIENT_ID || "").trim(), clientSecret: String(env.CTRADER_CLIENT_SECRET) }, 2101);
     const accountList = await send(2149, { accessToken }, 2150);
     const permissionScope = String(accountList.permissionScope || "SCOPE_VIEW").toUpperCase();
     if (permissionScope.includes("TRADE")) throw new Error("The cTrader connection has trading permission. Re-authorize with Accounts (read-only) scope.");
@@ -3685,11 +3685,12 @@ const entitlement = await getSubscriptionEntitlement(env, user);
 if (!entitlement.active) {
 return paymentRequiredResponse(entitlement);
 }
-if (!env.CTRADER_CLIENT_ID) {
+const ctraderClientId = String(env.CTRADER_CLIENT_ID || "").trim();
+if (!/^\d+_[A-Za-z0-9]+$/.test(ctraderClientId)) {
 return json({
 ok: false,
-error: "cTrader client ID is not configured"
-}, 500);
+error: "CTRADER_CLIENT_ID is missing or malformed. Set the complete cTrader Client ID from the Credentials section (the value containing the underscore), not the numeric Application ID."
+}, 503);
 }
 if (!env.CTRADER_TOKEN_ENCRYPTION_KEY) {
 return json({
@@ -3728,7 +3729,7 @@ new Uint8Array(32)
 
     authUrl.searchParams.set(
       "client_id",
-      String(env.CTRADER_CLIENT_ID)
+      ctraderClientId
     );
 
     authUrl.searchParams.set(
@@ -3833,7 +3834,7 @@ const stateHash = await ctraderHash(state);
 
     tokenUrl.searchParams.set(
       "client_id",
-      String(env.CTRADER_CLIENT_ID)
+      String(env.CTRADER_CLIENT_ID || "").trim()
     );
 
     tokenUrl.searchParams.set(
