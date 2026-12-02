@@ -1353,6 +1353,130 @@ async function handleMT5AccountRead(request, env, user) {
 }
 
 /* =========================================
+MT5 HISTORICAL DEALS BRIDGE (READ ONLY)
+========================================= */
+async function handleMT5DealsIngest(request, env) {
+  if (request.method !== "POST") return json({ ok: false, error: "Method not allowed." }, 405, { Allow: "POST" });
+  if (!mt5AccountBridgeToken(request, env)) return json({ ok: false, error: "Unauthorized MT5 terminal." }, 401);
+  if (!env.DB) return json({ ok: false, error: "Database unavailable." }, 503);
+  const configuredLogin = String(env.MT5_ACCOUNT_LOGIN || "").trim();
+  if (!/^[0-9]{1,32}$/.test(configuredLogin)) return json({ ok: false, error: "MT5_ACCOUNT_LOGIN is not configured." }, 503);
+  let body;
+  try { body = await readJsonLimited(request, 512000); }
+  catch { return json({ ok: false, error: "Invalid MT5 deal-history payload." }, 400); }
+  const accountLogin = String(body?.accountLogin || "").trim();
+  const environment = String(body?.environment || "").toLowerCase();
+  const timestampMs = Number(body?.timestampMs);
+  const deals = body?.deals;
+  if (accountLogin !== configuredLogin) return json({ ok: false, error: "Terminal account does not match the configured MT5 account." }, 403);
+  if (environment !== "demo") return json({ ok: false, error: "Only MT5 demo deal history is accepted." }, 422);
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0 || timestampMs > Date.now() + 30000 || Date.now() - timestampMs > 600000) {
+    return json({ ok: false, error: "Deal-history batch timestamp is invalid or too old." }, 422);
+  }
+  if (!Array.isArray(deals) || deals.length > 300) return json({ ok: false, error: "Deal batch must contain between 0 and 300 records." }, 422);
+  const normalized = [];
+  const seen = new Set();
+  const dealTypes = new Set(["BUY", "SELL", "BALANCE", "CREDIT", "CHARGE", "CORRECTION", "BONUS", "COMMISSION", "COMMISSION_DAILY", "COMMISSION_MONTHLY", "COMMISSION_AGENT_DAILY", "COMMISSION_AGENT_MONTHLY", "INTEREST", "BUY_CANCELED", "SELL_CANCELED", "DIVIDEND", "DIVIDEND_FRANKED", "TAX"]);
+  const entryTypes = new Set(["IN", "OUT", "INOUT", "OUT_BY", "UNKNOWN"]);
+  for (const d of deals) {
+    const ticket = String(d?.ticket ?? "").trim();
+    const orderTicket = String(d?.orderTicket ?? "0").trim();
+    const positionId = String(d?.positionId ?? "0").trim();
+    const symbol = String(d?.symbol || "").trim();
+    const type = String(d?.type || "").toUpperCase();
+    const entry = String(d?.entry || "UNKNOWN").toUpperCase();
+    const volume = Number(d?.volume ?? 0), price = Number(d?.price ?? 0);
+    const profit = Number(d?.profit ?? 0), commission = Number(d?.commission ?? 0);
+    const swap = Number(d?.swap ?? 0), fee = Number(d?.fee ?? 0);
+    const magic = String(d?.magic ?? "0").trim();
+    const comment = String(d?.comment ?? "").slice(0, 160);
+    const timeMs = Number(d?.timeMs);
+    if (!/^[0-9]{1,24}$/.test(ticket) || seen.has(ticket) || !/^[0-9]{1,24}$/.test(orderTicket) ||
+        !/^[0-9]{1,24}$/.test(positionId) || !symbol || symbol.length > 32 || !dealTypes.has(type) || !entryTypes.has(entry) ||
+        ![volume, price, profit, commission, swap, fee, timeMs].every(Number.isFinite) || volume < 0 || volume > 100000 ||
+        price < 0 || timeMs < Date.UTC(2000, 0, 1) || timeMs > Date.now() + 86400000 ||
+        Math.max(Math.abs(profit), Math.abs(commission), Math.abs(swap), Math.abs(fee), price) > 1e12 ||
+        !/^-?[0-9]{1,24}$/.test(magic)) {
+      return json({ ok: false, error: "An MT5 deal failed ticket, lifecycle, value, or timestamp validation." }, 422);
+    }
+    seen.add(ticket);
+    normalized.push({ ticket, orderTicket, positionId, symbol, type, entry, volume, price, profit, commission, swap, fee, magic, comment, timeMs: Math.floor(timeMs) });
+  }
+  if (!normalized.length) return json({ ok: true, accountLogin, received: 0, insertedOrUpdated: 0, duplicatesSafe: true });
+  const receivedAt = Date.now();
+  const statements = normalized.map(d => env.DB.prepare(`INSERT INTO mt5_deals
+    (account_login, deal_ticket, order_ticket, position_id, symbol, deal_type, entry_type, volume, price, profit, commission, swap, fee, magic, comment, deal_time_ms, source_updated_at_ms, received_at_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(account_login, deal_ticket) DO UPDATE SET
+      order_ticket=excluded.order_ticket, position_id=excluded.position_id, symbol=excluded.symbol,
+      deal_type=excluded.deal_type, entry_type=excluded.entry_type, volume=excluded.volume, price=excluded.price,
+      profit=excluded.profit, commission=excluded.commission, swap=excluded.swap, fee=excluded.fee,
+      magic=excluded.magic, comment=excluded.comment, deal_time_ms=excluded.deal_time_ms,
+      source_updated_at_ms=excluded.source_updated_at_ms, received_at_ms=excluded.received_at_ms
+    WHERE mt5_deals.order_ticket IS NOT excluded.order_ticket OR mt5_deals.position_id IS NOT excluded.position_id
+      OR mt5_deals.symbol IS NOT excluded.symbol OR mt5_deals.deal_type IS NOT excluded.deal_type
+      OR mt5_deals.entry_type IS NOT excluded.entry_type OR mt5_deals.volume IS NOT excluded.volume
+      OR mt5_deals.price IS NOT excluded.price OR mt5_deals.profit IS NOT excluded.profit
+      OR mt5_deals.commission IS NOT excluded.commission OR mt5_deals.swap IS NOT excluded.swap
+      OR mt5_deals.fee IS NOT excluded.fee OR mt5_deals.magic IS NOT excluded.magic
+      OR mt5_deals.comment IS NOT excluded.comment OR mt5_deals.deal_time_ms IS NOT excluded.deal_time_ms`)
+    .bind(accountLogin, d.ticket, d.orderTicket, d.positionId, d.symbol, d.type, d.entry, d.volume, d.price,
+      d.profit, d.commission, d.swap, d.fee, d.magic, d.comment, d.timeMs, Math.floor(timestampMs), receivedAt));
+  try { await env.DB.batch(statements); }
+  catch (error) {
+    console.error("MT5 deal history storage failed:", error.message);
+    return json({ ok: false, error: "Unable to store MT5 deal history. Apply the Phase 12.4 migration and check Worker logs." }, 503);
+  }
+  return json({ ok: true, accountLogin, received: normalized.length, insertedOrUpdated: normalized.length, duplicatesSafe: true, receivedAt: new Date(receivedAt).toISOString() });
+}
+
+async function handleMT5DealsRead(request, env, user, url) {
+  if (request.method !== "GET") return json({ ok: false, error: "Method not allowed." }, 405, { Allow: "GET" });
+  if (!env.DB) return json({ ok: false, error: "Database unavailable." }, 503);
+  const accountLogin = String(env.MT5_ACCOUNT_LOGIN || "").trim();
+  const ownerEmail = String(env.MT5_ACCOUNT_OWNER_EMAIL || "").trim().toLowerCase();
+  if (!/^[0-9]{1,32}$/.test(accountLogin) || !ownerEmail) return json({ ok: false, error: "MT5 account ownership is not configured." }, 503);
+  if (!user?.email || String(user.email).trim().toLowerCase() !== ownerEmail) return json({ ok: false, error: "This MT5 account is not assigned to the signed-in TradeLab user." }, 403);
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(url.searchParams.get("limit") || 100))));
+  const beforeMsRaw = url.searchParams.get("beforeMs");
+  const beforeMs = beforeMsRaw === null ? null : Number(beforeMsRaw);
+  if (beforeMs !== null && (!Number.isFinite(beforeMs) || beforeMs <= 0)) return json({ ok: false, error: "Invalid beforeMs cursor." }, 400);
+  try {
+    const query = beforeMs === null
+      ? await env.DB.prepare(`SELECT deal_ticket, order_ticket, position_id, symbol, deal_type, entry_type, volume, price, profit, commission, swap, fee, magic, comment, deal_time_ms FROM mt5_deals WHERE account_login = ? ORDER BY deal_time_ms DESC, CAST(deal_ticket AS INTEGER) DESC LIMIT ?`).bind(accountLogin, limit + 1).all()
+      : await env.DB.prepare(`SELECT deal_ticket, order_ticket, position_id, symbol, deal_type, entry_type, volume, price, profit, commission, swap, fee, magic, comment, deal_time_ms FROM mt5_deals WHERE account_login = ? AND deal_time_ms < ? ORDER BY deal_time_ms DESC, CAST(deal_ticket AS INTEGER) DESC LIMIT ?`).bind(accountLogin, beforeMs, limit + 1).all();
+    const rows = query.results || [];
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit);
+    const deals = page.map(d => ({ ticket: String(d.deal_ticket), orderTicket: String(d.order_ticket), positionId: String(d.position_id), symbol: d.symbol, type: d.deal_type, entry: d.entry_type, volume: Number(d.volume), price: Number(d.price), profit: Number(d.profit), commission: Number(d.commission), swap: Number(d.swap), fee: Number(d.fee), magic: String(d.magic), comment: d.comment, timeMs: Number(d.deal_time_ms), time: new Date(Number(d.deal_time_ms)).toISOString() }));
+    const summaryResult = await env.DB.prepare(`SELECT position_id, symbol,
+      MIN(CASE WHEN entry_type IN ('IN','INOUT') THEN deal_time_ms END) AS opened_at_ms,
+      MAX(CASE WHEN entry_type IN ('OUT','INOUT','OUT_BY') THEN deal_time_ms END) AS closed_at_ms,
+      SUM(CASE WHEN entry_type IN ('IN','INOUT') THEN volume ELSE 0 END) AS entry_volume,
+      SUM(CASE WHEN entry_type IN ('OUT','INOUT','OUT_BY') THEN volume ELSE 0 END) AS exit_volume,
+      SUM(profit) AS gross_profit, SUM(commission) AS commission, SUM(swap) AS swap, SUM(fee) AS fees,
+      COUNT(*) AS deal_count
+      FROM mt5_deals WHERE account_login = ? AND position_id <> '0'
+      GROUP BY position_id, symbol ORDER BY MAX(deal_time_ms) DESC LIMIT 500`).bind(accountLogin).all();
+    const positionSummaries = (summaryResult.results || []).map(r => ({
+      positionId: String(r.position_id), symbol: r.symbol,
+      openedAt: r.opened_at_ms ? new Date(Number(r.opened_at_ms)).toISOString() : null,
+      closedAt: r.closed_at_ms ? new Date(Number(r.closed_at_ms)).toISOString() : null,
+      entryVolume: Number(r.entry_volume || 0), exitVolume: Number(r.exit_volume || 0),
+      grossProfit: Number(r.gross_profit || 0), commission: Number(r.commission || 0),
+      swap: Number(r.swap || 0), fees: Number(r.fees || 0),
+      netResult: Number(r.gross_profit || 0) + Number(r.commission || 0) + Number(r.swap || 0) + Number(r.fees || 0),
+      dealCount: Number(r.deal_count || 0), lifecycle: Number(r.exit_volume || 0) > 0 && Number(r.exit_volume || 0) >= Number(r.entry_volume || 0) ? "closed-or-fully-exited" : "open-or-partially-exited"
+    }));
+    const totals = await env.DB.prepare(`SELECT COUNT(*) AS deal_count, COALESCE(SUM(profit),0) AS profit, COALESCE(SUM(commission),0) AS commission, COALESCE(SUM(swap),0) AS swap, COALESCE(SUM(fee),0) AS fees, MAX(deal_time_ms) AS latest_deal_ms FROM mt5_deals WHERE account_login = ?`).bind(accountLogin).first();
+    return json({ ok: true, accountLogin, deals, positionSummaries, pagination: { limit, hasMore, nextBeforeMs: hasMore && page.length ? Number(page[page.length - 1].deal_time_ms) : null }, totals: { dealCount: Number(totals?.deal_count || 0), profit: Number(totals?.profit || 0), commission: Number(totals?.commission || 0), swap: Number(totals?.swap || 0), fees: Number(totals?.fees || 0), netResult: Number(totals?.profit || 0) + Number(totals?.commission || 0) + Number(totals?.swap || 0) + Number(totals?.fees || 0), latestDealAt: totals?.latest_deal_ms ? new Date(Number(totals.latest_deal_ms)).toISOString() : null } });
+  } catch (error) {
+    console.error("MT5 deal history read failed:", error.message);
+    return json({ ok: false, error: "MT5 deal-history table is unavailable. Apply the Phase 12.4 migration." }, 503);
+  }
+}
+
+/* =========================================
 MT5 DEMO EXECUTION COMMAND BRIDGE
 ========================================= */
 function mt5ExecutionToken(request, env) {
@@ -10482,6 +10606,7 @@ async function routeRequest(request, env, ctx) {
       path === "/api/flutterwave/webhook" ||
       path === "/api/mt5/bridge/ingest" ||
       path === "/api/mt5/account/ingest" ||
+      path === "/api/mt5/deals/ingest" ||
       path === "/api/mt5/execution/poll" ||
       path === "/api/mt5/execution/ack";
     if (path.startsWith("/api/") && !originExempt &&
@@ -10508,6 +10633,9 @@ async function routeRequest(request, env, ctx) {
     }
     if (path === "/api/mt5/account/ingest") {
       return await handleMT5AccountIngest(request, env);
+    }
+    if (path === "/api/mt5/deals/ingest") {
+      return await handleMT5DealsIngest(request, env);
     }
     if (path === "/api/mt5/execution/poll") {
       return await handleMT5ExecutionPoll(request, env);
@@ -10541,6 +10669,9 @@ async function routeRequest(request, env, ctx) {
       }
       if (path === "/api/mt5/account") {
         return await handleMT5AccountRead(request, env, user);
+      }
+      if (path === "/api/mt5/deals") {
+        return await handleMT5DealsRead(request, env, user, url);
       }
 
       // Market intelligence is a protected API and runs only after authentication.
