@@ -1391,8 +1391,12 @@ async function handleMT5DealsIngest(request, env) {
     const magic = String(d?.magic ?? "0").trim();
     const comment = String(d?.comment ?? "").slice(0, 160);
     const timeMs = Number(d?.timeMs);
+    const isTradeDeal = type === "BUY" || type === "SELL";
+    const validSymbol = symbol.length <= 32 &&
+      (symbol === "" || /^[A-Za-z0-9._#-]+$/.test(symbol)) &&
+      (isTradeDeal ? symbol.length > 0 : true);
     if (!/^[0-9]{1,24}$/.test(ticket) || seen.has(ticket) || !/^[0-9]{1,24}$/.test(orderTicket) ||
-        !/^[0-9]{1,24}$/.test(positionId) || !symbol || symbol.length > 32 || !dealTypes.has(type) || !entryTypes.has(entry) ||
+        !/^[0-9]{1,24}$/.test(positionId) || !validSymbol || !dealTypes.has(type) || !entryTypes.has(entry) ||
         ![volume, price, profit, commission, swap, fee, timeMs].every(Number.isFinite) || volume < 0 || volume > 100000 ||
         price < 0 || timeMs < Date.UTC(2000, 0, 1) || timeMs > Date.now() + 86400000 ||
         Math.max(Math.abs(profit), Math.abs(commission), Math.abs(swap), Math.abs(fee), price) > 1e12 ||
@@ -1439,12 +1443,20 @@ async function handleMT5DealsRead(request, env, user, url) {
   if (!user?.email || String(user.email).trim().toLowerCase() !== ownerEmail) return json({ ok: false, error: "This MT5 account is not assigned to the signed-in TradeLab user." }, 403);
   const limit = Math.min(200, Math.max(1, Math.floor(Number(url.searchParams.get("limit") || 100))));
   const beforeMsRaw = url.searchParams.get("beforeMs");
+  const beforeTicketRaw = url.searchParams.get("beforeTicket");
   const beforeMs = beforeMsRaw === null ? null : Number(beforeMsRaw);
-  if (beforeMs !== null && (!Number.isFinite(beforeMs) || beforeMs <= 0)) return json({ ok: false, error: "Invalid beforeMs cursor." }, 400);
+  const beforeTicket = beforeTicketRaw === null ? null : String(beforeTicketRaw).trim();
+  if ((beforeMs === null) !== (beforeTicket === null) ||
+      (beforeMs !== null && (!Number.isFinite(beforeMs) || beforeMs <= 0 || !/^[0-9]{1,24}$/.test(beforeTicket)))) {
+    return json({ ok: false, error: "Provide a valid beforeMs and beforeTicket cursor pair." }, 400);
+  }
   try {
+    const selectColumns = `SELECT deal_ticket, order_ticket, position_id, symbol, deal_type, entry_type, volume, price, profit, commission, swap, fee, magic, comment, deal_time_ms FROM mt5_deals`;
+    const orderClause = ` ORDER BY deal_time_ms DESC, length(deal_ticket) DESC, deal_ticket DESC LIMIT ?`;
     const query = beforeMs === null
-      ? await env.DB.prepare(`SELECT deal_ticket, order_ticket, position_id, symbol, deal_type, entry_type, volume, price, profit, commission, swap, fee, magic, comment, deal_time_ms FROM mt5_deals WHERE account_login = ? ORDER BY deal_time_ms DESC, CAST(deal_ticket AS INTEGER) DESC LIMIT ?`).bind(accountLogin, limit + 1).all()
-      : await env.DB.prepare(`SELECT deal_ticket, order_ticket, position_id, symbol, deal_type, entry_type, volume, price, profit, commission, swap, fee, magic, comment, deal_time_ms FROM mt5_deals WHERE account_login = ? AND deal_time_ms < ? ORDER BY deal_time_ms DESC, CAST(deal_ticket AS INTEGER) DESC LIMIT ?`).bind(accountLogin, beforeMs, limit + 1).all();
+      ? await env.DB.prepare(`${selectColumns} WHERE account_login = ?${orderClause}`).bind(accountLogin, limit + 1).all()
+      : await env.DB.prepare(`${selectColumns} WHERE account_login = ? AND (deal_time_ms < ? OR (deal_time_ms = ? AND (length(deal_ticket) < length(?) OR (length(deal_ticket) = length(?) AND deal_ticket < ?))))${orderClause}`)
+          .bind(accountLogin, beforeMs, beforeMs, beforeTicket, beforeTicket, beforeTicket, limit + 1).all();
     const rows = query.results || [];
     const hasMore = rows.length > limit;
     const page = rows.slice(0, limit);
@@ -1469,7 +1481,12 @@ async function handleMT5DealsRead(request, env, user, url) {
       dealCount: Number(r.deal_count || 0), lifecycle: Number(r.exit_volume || 0) > 0 && Number(r.exit_volume || 0) >= Number(r.entry_volume || 0) ? "closed-or-fully-exited" : "open-or-partially-exited"
     }));
     const totals = await env.DB.prepare(`SELECT COUNT(*) AS deal_count, COALESCE(SUM(profit),0) AS profit, COALESCE(SUM(commission),0) AS commission, COALESCE(SUM(swap),0) AS swap, COALESCE(SUM(fee),0) AS fees, MAX(deal_time_ms) AS latest_deal_ms FROM mt5_deals WHERE account_login = ?`).bind(accountLogin).first();
-    return json({ ok: true, accountLogin, deals, positionSummaries, pagination: { limit, hasMore, nextBeforeMs: hasMore && page.length ? Number(page[page.length - 1].deal_time_ms) : null }, totals: { dealCount: Number(totals?.deal_count || 0), profit: Number(totals?.profit || 0), commission: Number(totals?.commission || 0), swap: Number(totals?.swap || 0), fees: Number(totals?.fees || 0), netResult: Number(totals?.profit || 0) + Number(totals?.commission || 0) + Number(totals?.swap || 0) + Number(totals?.fees || 0), latestDealAt: totals?.latest_deal_ms ? new Date(Number(totals.latest_deal_ms)).toISOString() : null } });
+    const lastPageDeal = hasMore && page.length ? page[page.length - 1] : null;
+    return json({ ok: true, accountLogin, deals, positionSummaries, pagination: {
+      limit, hasMore,
+      nextBeforeMs: lastPageDeal ? Number(lastPageDeal.deal_time_ms) : null,
+      nextBeforeTicket: lastPageDeal ? String(lastPageDeal.deal_ticket) : null
+    }, totals: { dealCount: Number(totals?.deal_count || 0), profit: Number(totals?.profit || 0), commission: Number(totals?.commission || 0), swap: Number(totals?.swap || 0), fees: Number(totals?.fees || 0), netResult: Number(totals?.profit || 0) + Number(totals?.commission || 0) + Number(totals?.swap || 0) + Number(totals?.fees || 0), latestDealAt: totals?.latest_deal_ms ? new Date(Number(totals.latest_deal_ms)).toISOString() : null } });
   } catch (error) {
     console.error("MT5 deal history read failed:", error.message);
     return json({ ok: false, error: "MT5 deal-history table is unavailable. Apply the Phase 12.4 migration." }, 503);
