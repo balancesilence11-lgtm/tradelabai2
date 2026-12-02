@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useState } from "react";
 
-const card = { background: "#ffffff", color: "#172b4d", border: "1px solid #e2e8f0", borderRadius: 14, padding: 18, boxShadow: "0 2px 10px rgba(15, 23, 42, 0.04)" };
+const card = { background: "#ffffff", color: "#172b4d", border: "1px solid #e2e8f0", borderRadius: 14, padding: 18, boxShadow: "0 2px 10px rgba(15, 23, 42, 0.04)", marginTop: 18 };
 const button = { border: 0, borderRadius: 9, padding: "10px 14px", fontWeight: 700, cursor: "pointer" };
+const APPROVED_DEMO_ACCOUNT = "2672150";
 
 export default function CTraderReadOnlyPanel() {
   const [status, setStatus] = useState({ loading: true, connected: false, message: "Checking cTrader connection…" });
-  const [accounts, setAccounts] = useState([]);
+  const [account, setAccount] = useState(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -14,31 +15,59 @@ export default function CTraderReadOnlyPanel() {
     setError("");
     try {
       const [statusResponse, accountResponse] = await Promise.all([
-        fetch("/api/brokers/sync/status", { credentials: "include" }),
-        fetch("/api/brokers/accounts", { credentials: "include" })
+        fetch("/api/brokers/sync/status", { credentials: "include", cache: "no-store" }),
+        fetch("/api/brokers/accounts", { credentials: "include", cache: "no-store" })
       ]);
       const statusData = await statusResponse.json();
       const accountData = await accountResponse.json();
       if (!statusResponse.ok || !statusData.ok) throw new Error(statusData.error || "Unable to read broker connection status.");
       if (!accountResponse.ok || !accountData.ok) throw new Error(accountData.error || "Unable to load synchronized broker accounts.");
       const connection = statusData.connections?.ctrader || {};
-      setStatus({ loading: false, connected: Boolean(connection.connected), message: connection.message || "cTrader connection status loaded.", tokenExpiresAt: connection.tokenExpiresAt || null });
-      setAccounts((Array.isArray(accountData.accounts) ? accountData.accounts : []).filter(item => item.broker === "ctrader"));
+      const approved = (Array.isArray(accountData.accounts) ? accountData.accounts : [])
+        .find(item => item.broker === "ctrader" && String(item.account_id) === APPROVED_DEMO_ACCOUNT && String(item.environment).toLowerCase() === "demo");
+      setStatus({
+        loading: false,
+        connected: Boolean(connection.connected),
+        message: connection.message || "cTrader connection status loaded.",
+        tokenExpiresAt: connection.tokenExpiresAt || null,
+        lastSyncAt: connection.lastSyncAt || approved?.synced_at || null,
+        accountId: connection.accountId || approved?.account_id || null
+      });
+      setAccount(approved || null);
     } catch (err) {
       setStatus(previous => ({ ...previous, loading: false }));
       setError(err.message || "cTrader status could not be loaded.");
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const result = params.get("ctrader");
+    if (result === "ctrader_connected") setNotice("cTrader authorization completed. Synchronize the approved Demo account to retrieve its latest metrics.");
+    else if (result) setError(`cTrader authorization result: ${result.replaceAll("_", " ")}.`);
+    if (result) {
+      params.delete("ctrader");
+      const query = params.toString();
+      window.history.replaceState({}, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
+    }
+    load();
+  }, [load]);
 
   async function synchronize() {
     setBusy(true); setError(""); setNotice("");
     try {
-      const response = await fetch("/api/brokers/ctrader/sync", { method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const response = await fetch("/api/brokers/ctrader/sync", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
       const data = await response.json();
       if (!response.ok || !data.ok) throw new Error(data.error || data.message || "cTrader synchronization failed.");
-      setNotice(`Synchronized ${data.demoAccountCount} demo account(s). Permission: ${data.permissionScope || "read-only"}.`);
+      if (!(data.accounts || []).some(item => String(item.accountId) === APPROVED_DEMO_ACCOUNT)) {
+        throw new Error(`The authorized cTrader response did not include approved Demo account ${APPROVED_DEMO_ACCOUNT}. No other account was accepted.`);
+      }
+      setNotice(`Demo account ${APPROVED_DEMO_ACCOUNT} synchronized successfully. Read-only permission: ${data.permissionScope || "view"}.`);
       await load();
     } catch (err) {
       setError(err.message || "cTrader synchronization failed.");
@@ -47,43 +76,44 @@ export default function CTraderReadOnlyPanel() {
     }
   }
 
-  const money = (value, currency) => {
+  const money = value => {
     const number = Number(value);
-    if (!Number.isFinite(number)) return "Not supplied by account response";
-    return `${number.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency || ""}`.trim();
+    if (value == null || !Number.isFinite(number)) return "Not supplied";
+    return number.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   };
+  const currency = account?.currency || "—";
 
   return (
     <section style={card}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
         <div>
           <h3 style={{ margin: "0 0 5px" }}>cTrader Open API</h3>
-          <div style={{ color: "#64748b", fontSize: 13 }}>Demo-account connection and read-only synchronization.</div>
+          <div style={{ color: "#64748b", fontSize: 13 }}>Approved Demo account · server-side OAuth · read-only synchronization.</div>
         </div>
         <span style={{ borderRadius: 20, padding: "6px 10px", fontSize: 11, fontWeight: 800, background: status.connected ? "#dcfce7" : "#f1f5f9", color: status.connected ? "#166534" : "#475569" }}>
           {status.loading ? "CHECKING" : status.connected ? "OAUTH CONNECTED" : "NOT CONNECTED"}
         </span>
       </div>
+
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(145px,1fr))", gap: 10, marginTop: 14 }}>
-        <div style={{ background: "#f8fafc", borderRadius: 10, padding: 12 }}><small style={{ color: "#64748b" }}>Connection</small><div style={{ fontWeight: 800, marginTop: 5 }}>{status.connected ? "Connected" : "Disconnected"}</div></div>
-        <div style={{ background: "#f8fafc", borderRadius: 10, padding: 12 }}><small style={{ color: "#64748b" }}>Demo accounts synced</small><div style={{ fontWeight: 800, marginTop: 5 }}>{accounts.length}</div></div>
-        <div style={{ background: "#f8fafc", borderRadius: 10, padding: 12 }}><small style={{ color: "#64748b" }}>Execution</small><div style={{ fontWeight: 800, marginTop: 5, color: "#166534" }}>Disabled · Read-only</div></div>
+        <div style={{ background: "#f8fafc", borderRadius: 10, padding: 12 }}><small style={{ color: "#64748b" }}>Approved account</small><div style={{ fontWeight: 800, marginTop: 5 }}>{account?.account_id || APPROVED_DEMO_ACCOUNT}</div></div>
+        <div style={{ background: "#f8fafc", borderRadius: 10, padding: 12 }}><small style={{ color: "#64748b" }}>Balance</small><div style={{ fontWeight: 800, marginTop: 5 }}>{account ? `${currency} ${money(account.balance)}` : "Not synchronized"}</div></div>
+        <div style={{ background: "#f8fafc", borderRadius: 10, padding: 12 }}><small style={{ color: "#64748b" }}>Equity</small><div style={{ fontWeight: 800, marginTop: 5 }}>{account ? `${currency} ${money(account.equity)}` : "Not synchronized"}</div></div>
+        <div style={{ background: "#f8fafc", borderRadius: 10, padding: 12 }}><small style={{ color: "#64748b" }}>Floating P/L</small><div style={{ fontWeight: 800, marginTop: 5 }}>{account ? `${currency} ${money(account.floating_pnl)}` : "Not synchronized"}</div></div>
       </div>
+
       <p style={{ color: "#64748b", fontSize: 12, margin: "12px 0" }}>{status.message}</p>
+      {status.lastSyncAt && <p style={{ color: "#64748b", fontSize: 12, margin: "0 0 12px" }}>Last successful synchronization: {new Date(status.lastSyncAt).toLocaleString()}</p>}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        {!status.connected && <button style={{ ...button, background: "#0f766e", color: "white" }} onClick={() => { window.location.href = "/api/ctrader/connect"; }}>Connect cTrader Demo</button>}
-        <button style={{ ...button, background: "#1e293b", color: "white" }} onClick={synchronize} disabled={!status.connected || busy}>{busy ? "Synchronizing…" : "Synchronize Demo Accounts"}</button>
+        {!status.connected && <button style={{ ...button, background: "#0f766e", color: "white" }} onClick={() => { window.location.href = "/api/ctrader/connect"; }}>Authorize cTrader Demo</button>}
+        <button style={{ ...button, background: "#1e293b", color: "white", opacity: !status.connected || busy ? 0.55 : 1 }} onClick={synchronize} disabled={!status.connected || busy}>{busy ? "Synchronizing…" : "Synchronize approved Demo account"}</button>
         <button style={{ ...button, background: "#e2e8f0", color: "#1e293b" }} onClick={load} disabled={busy}>Refresh Status</button>
       </div>
-      {notice && <p role="status" style={{ color: "#166534", fontSize: 13 }}>{notice}</p>}
-      {error && <p role="alert" style={{ color: "#b91c1c", fontSize: 13 }}>{error}</p>}
-      <div style={{ overflowX: "auto", marginTop: 14 }}>
-        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 520 }}>
-          <thead><tr>{["Account ID", "Type", "Balance", "Leverage", "Environment"].map(label => <th key={label} style={{ textAlign: "left", padding: 9, borderBottom: "1px solid #e2e8f0", fontSize: 12 }}>{label}</th>)}</tr></thead>
-          <tbody>{accounts.length ? accounts.map(account => <tr key={account.account_id}><td style={{ padding: 9 }}>{account.account_id}</td><td style={{ padding: 9 }}>{account.account_type || "DEMO"}</td><td style={{ padding: 9 }}>{money(account.balance, account.currency)}</td><td style={{ padding: 9 }}>{account.leverage || "—"}</td><td style={{ padding: 9 }}>DEMO</td></tr>) : <tr><td colSpan="5" style={{ padding: 12, color: "#64748b" }}>No cTrader demo account snapshots yet. Connect and synchronize to retrieve account information.</td></tr>}</tbody>
-        </table>
-      </div>
-      <p style={{ color: "#64748b", fontSize: 11, lineHeight: 1.6, marginBottom: 0 }}>Only cTrader demo accounts are synchronized. OAuth tokens and the application secret remain server-side and encrypted. No order, amend, cancel, or close-position messages are sent.</p>
+      {notice && <p role="status" style={{ color: "#166534", fontSize: 13, marginBottom: 0 }}>{notice}</p>}
+      {error && <p role="alert" style={{ color: "#b91c1c", fontSize: 13, marginBottom: 0 }}>{error}</p>}
+      <p style={{ color: "#64748b", fontSize: 11, lineHeight: 1.6, marginBottom: 0, marginTop: 14 }}>
+        Strict account allowlist: Demo {APPROVED_DEMO_ACCOUNT} only. Live accounts are rejected. OAuth uses the Accounts/view permission. Access and refresh tokens remain encrypted server-side. No order placement, modification, cancellation or position closing is implemented in this integration.
+      </p>
     </section>
   );
 }
