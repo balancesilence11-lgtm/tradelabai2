@@ -1,42 +1,32 @@
-TRADELAB AI — PHASE 10: D1 WRITE OPTIMIZATION
-Release: MT5 bridge write-optimized Worker + MT5 EA v1.21
+TradeLab AI — Phase 12.5 Consolidated cTrader Demo Read-only Deployment
 
-PURPOSE
-Reduce Cloudflare D1 row writes caused by frequent MT5 quote updates, repeated candle-history uploads, and delete/reinsert account-position synchronization.
+Files in this package:
+- worker.js — complete Worker replacement, including Client ID validation, OAuth callback redirect handling, encrypted token storage/refresh, strict SCOPE_VIEW enforcement, and cTrader WebSocket account synchronization.
+- src/main.jsx — complete frontend replacement integrating the cTrader panel into Broker Connections.
+- src/CTraderReadOnlyPanel.jsx — complete cTrader connection, status, refresh and account metrics panel.
+- migrations/20261202_phase12_5_ctrader_readonly.sql — idempotent D1 schema migration for cTrader OAuth and broker snapshots/status.
 
-FILES IN THIS UPDATE
-1. worker.js — complete replacement Worker, based on the latest consolidated MT5 execution Worker package. Existing routes and the MT5 execution owner restriction are preserved.
-2. mt5/TradeLabDataBridge.mq5 — complete replacement EA v1.21.
+Security controls:
+- Only cTrader Demo account 2672150 is accepted for synchronization.
+- cTrader must return SCOPE_VIEW exactly. SCOPE_TRADE or any other/missing scope is rejected.
+- cTrader WebSocket connection uses the demo endpoint.
+- No order placement, modification, cancellation or position-closing requests are implemented.
+- Equity is calculated as balance plus aggregate net unrealized P/L from cTrader's read-only P&L response. Margin/free margin are left unset because this integration does not currently retrieve them.
 
-KEY CHANGES
-- MT5 quotes default to one upload every 10 seconds instead of every second.
-- MT5 account snapshots default to one upload every 30 seconds instead of every 5 seconds.
-- EA timer runs every 5 seconds, which also reduces unnecessary execution-poll requests.
-- Historical candles are uploaded once per timeframe. When a new bar opens, only that new candle is uploaded; the full 250-bar history is no longer resent at every bar transition.
-- The currently forming candle is refreshed at most once per minute.
-- Worker rejects duplicate quote writes within an 8-second source-time window while still returning a successful response to the EA.
-- Candle UPSERTs update existing rows only when OHLC/volume/spread values actually change.
-- Account synchronization upserts open positions by ticket and updates only changed position rows. It no longer deletes and reinserts every open position on every heartbeat. Positions that have closed are removed separately.
-- No new D1 migration is required. Existing MT5 account and execution tables are retained.
+Deployment:
+1. Keep the existing Cloudflare D1 database binding named DB.
+2. Apply the SQL migration to the existing tradelab-ai-db database. The statements use IF NOT EXISTS and do not drop existing data.
+3. Confirm these Worker secrets are configured:
+   - CTRADER_CLIENT_ID = the complete Client ID from cTrader Credentials, including the underscore.
+   - CTRADER_CLIENT_SECRET = existing secret (do not paste into chat).
+   - CTRADER_TOKEN_ENCRYPTION_KEY = existing encryption key (do not paste into chat).
+   Do not replace or expose the Client Secret or encryption key.
+4. Replace the project worker.js with this package's worker.js and deploy the Worker.
+5. Replace src/main.jsx and add src/CTraderReadOnlyPanel.jsx, then deploy the frontend.
+6. Open TradeLab AI → Broker Connections → Authorize cTrader Demo. In cTrader, authorize only Demo account 2672150 and Accounts/view-only permission.
+7. Return to TradeLab AI and click Synchronize approved Demo account. Confirm account ID 2672150, balance, equity, floating P/L, and last synchronization time.
+8. Refresh the browser and confirm the connection and saved account snapshot remain visible.
 
-DEPLOYMENT
-1. Do not re-run the account/execution SQL migration. It has already been successfully applied.
-2. Replace the existing Cloudflare Worker entry file with worker.js and deploy it.
-3. Import mt5/TradeLabDataBridge.mq5 into MetaEditor and compile. Confirm 0 errors before attaching it.
-4. Keep the existing MT5_BRIDGE_TOKEN, MT5_ACCOUNT_LOGIN, and MT5_ACCOUNT_OWNER_EMAIL settings unchanged.
-5. Keep MT5_DEMO_EXECUTION_ENABLED=false and EA EnableDemoExecution=false during data-ingestion verification.
-6. Once the D1 daily quota resets, attach the EA to the configured DEMO account and US30 chart.
-7. Confirm quote timestamps, candle updates, account snapshots, and open positions update successfully.
-
-EA INPUT DEFAULTS
-- InpQuoteIntervalSeconds = 10
-- InpAccountSyncIntervalSeconds = 30
-- Timer = 5 seconds
-- InpHistoryBars remains 250 (initial upload only per timeframe)
-
-IMPORTANT
-- The current Cloudflare D1 Free daily row-write quota has already been exhausted. Deploying the optimization does not restore today's quota; ingestion may continue failing until the next UTC daily reset or until the plan quota is increased.
-- For Kenya (EAT, UTC+3), midnight UTC is 03:00 EAT.
-- Pause the EA until the reset/deployment is complete to avoid repeated failed requests.
-- This update does not enable real-money trading. Keep execution disabled until controlled demo testing is completed.
-- Worker JavaScript syntax and SQL behavior were checked in the build environment. MetaEditor compilation and live MT5 end-to-end verification must be completed in the user's environment.
+Important:
+- The cTrader OAuth consent must be completed by the user after deployment; it cannot be performed by this package.
+- This package has been syntax-checked, but no production Cloudflare deployment, OAuth authorization, cTrader WebSocket session, or live D1 migration has been performed by the assistant.
