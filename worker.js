@@ -3564,6 +3564,115 @@ binary += String.fromCharCode(byte);
 return btoa(binary);
 }
 
+async function ctraderDecrypt(env, encoded) {
+  if (!env.CTRADER_TOKEN_ENCRYPTION_KEY || !encoded) throw new Error("cTrader token encryption is unavailable.");
+  const raw = Uint8Array.from(atob(String(encoded)), character => character.charCodeAt(0));
+  if (raw.length < 29) throw new Error("Stored cTrader token is invalid.");
+  const iv = raw.slice(0, 12);
+  const ciphertext = raw.slice(12);
+  const secretHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(env.CTRADER_TOKEN_ENCRYPTION_KEY));
+  const key = await crypto.subtle.importKey("raw", secretHash, { name: "AES-GCM" }, false, ["decrypt"]);
+  const plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
+  return new TextDecoder().decode(plaintext);
+}
+
+async function ctraderGetValidAccessToken(env, userId) {
+  const connection = await env.DB.prepare(`SELECT access_token, refresh_token, token_expires_at FROM ctrader_connections WHERE user_id = ? LIMIT 1`).bind(userId).first();
+  if (!connection?.access_token || !connection?.refresh_token) throw new Error("cTrader is not connected. Connect your demo account first.");
+  const expiresAt = Date.parse(connection.token_expires_at || "");
+  if (Number.isFinite(expiresAt) && expiresAt > Date.now() + 300000) {
+    return await ctraderDecrypt(env, connection.access_token);
+  }
+  const refreshToken = await ctraderDecrypt(env, connection.refresh_token);
+  const refreshUrl = new URL(CTRADER_TOKEN_URL);
+  refreshUrl.searchParams.set("grant_type", "refresh_token");
+  refreshUrl.searchParams.set("refresh_token", refreshToken);
+  refreshUrl.searchParams.set("client_id", String(env.CTRADER_CLIENT_ID || ""));
+  refreshUrl.searchParams.set("client_secret", String(env.CTRADER_CLIENT_SECRET || ""));
+  const response = await fetch(refreshUrl.toString(), { method: "POST", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(12000) });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.accessToken || !data.refreshToken) throw new Error("cTrader authorization expired. Reconnect the demo account.");
+  const expiresIn = Math.max(60, Number(data.expiresIn || 3600));
+  await env.DB.prepare(`UPDATE ctrader_connections SET access_token = ?, refresh_token = ?, token_expires_at = ? WHERE user_id = ?`)
+    .bind(await ctraderEncrypt(env, data.accessToken), await ctraderEncrypt(env, data.refreshToken), new Date(Date.now() + expiresIn * 1000).toISOString(), userId).run();
+  return String(data.accessToken);
+}
+
+async function ctraderReadOnlySocketSync(env, accessToken) {
+  const socket = new WebSocket("wss://demo.ctraderapi.com:5036");
+  let sequence = 0;
+  const pending = new Map();
+  const opened = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Timed out connecting to cTrader demo Open API.")), 10000);
+    socket.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
+    socket.addEventListener("error", () => { clearTimeout(timer); reject(new Error("Unable to establish cTrader demo Open API connection.")); }, { once: true });
+  });
+  socket.addEventListener("message", event => {
+    let message;
+    try { message = JSON.parse(typeof event.data === "string" ? event.data : String(event.data)); } catch { return; }
+    const id = String(message?.clientMsgId || "");
+    if (id && pending.has(id)) {
+      const waiter = pending.get(id);
+      pending.delete(id);
+      clearTimeout(waiter.timer);
+      if (Number(message.payloadType) === 2142) waiter.reject(new Error(String(message.payload?.description || message.payload?.errorCode || "cTrader Open API rejected the request.")));
+      else waiter.resolve(message);
+    } else if (Number(message?.payloadType) === 2142) {
+      for (const [key, waiter] of pending) { pending.delete(key); clearTimeout(waiter.timer); waiter.reject(new Error(String(message.payload?.description || message.payload?.errorCode || "cTrader Open API error."))); }
+    }
+  });
+  socket.addEventListener("close", () => {
+    for (const [key, waiter] of pending) { pending.delete(key); clearTimeout(waiter.timer); waiter.reject(new Error("cTrader Open API connection closed unexpectedly.")); }
+  });
+  const send = async (payloadType, payload, expectedType) => {
+    await opened;
+    const clientMsgId = `tl_${Date.now().toString(36)}_${(++sequence).toString(36)}`;
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { pending.delete(clientMsgId); reject(new Error(`cTrader Open API request ${payloadType} timed out.`)); }, 10000);
+      pending.set(clientMsgId, { resolve: message => {
+        if (Number(message.payloadType) !== expectedType) { reject(new Error(`Unexpected cTrader response ${message.payloadType}; expected ${expectedType}.`)); return; }
+        resolve(message.payload || {});
+      }, reject, timer });
+      try { socket.send(JSON.stringify({ clientMsgId, payloadType, payload })); }
+      catch (error) { clearTimeout(timer); pending.delete(clientMsgId); reject(error); }
+    });
+  };
+  try {
+    await opened;
+    await send(2100, { clientId: String(env.CTRADER_CLIENT_ID), clientSecret: String(env.CTRADER_CLIENT_SECRET) }, 2101);
+    const accountList = await send(2149, { accessToken }, 2150);
+    const permissionScope = String(accountList.permissionScope || "SCOPE_VIEW").toUpperCase();
+    if (permissionScope.includes("TRADE")) throw new Error("The cTrader connection has trading permission. Re-authorize with Accounts (read-only) scope.");
+    const rawAccounts = Array.isArray(accountList.ctidTraderAccount) ? accountList.ctidTraderAccount : [];
+    if (rawAccounts.length > 20) throw new Error("cTrader returned more than 20 accounts; account sync safety limit reached.");
+    // Fail closed: an account must be explicitly identified by cTrader as demo.
+    const demoAccounts = rawAccounts.filter(account => account && account.isLive === false && String(account.ctidTraderAccountId || "").match(/^\d{1,24}$/));
+    const synced = [];
+    for (const account of demoAccounts) {
+      const accountId = String(account.ctidTraderAccountId);
+      await send(2102, { ctidTraderAccountId: accountId, accessToken }, 2103);
+      const traderResponse = await send(2121, { ctidTraderAccountId: accountId }, 2122);
+      const trader = traderResponse.trader || traderResponse;
+      const moneyDigits = Math.max(0, Math.min(8, Number(trader.moneyDigits ?? 2)));
+      const balanceRaw = Number(trader.balance);
+      const balance = Number.isFinite(balanceRaw) ? balanceRaw / (10 ** moneyDigits) : null;
+      const leverageRaw = Number(trader.leverageInCents);
+      const leverage = Number.isFinite(leverageRaw) && leverageRaw > 0 ? `${(leverageRaw / 100).toFixed(0)}:1` : "";
+      synced.push({
+        broker: "ctrader", accountId, accountType: "demo",
+        currency: String(trader.currency || trader.currencyCode || "UNKNOWN"),
+        balance, equity: null, margin: null, freeMargin: null, floatingPnl: null,
+        leverage, environment: "demo", source: "ctrader_open_api_read_only",
+        brokerName: String(trader.brokerName || account.brokerTitleShort || "cTrader"),
+        permissionScope
+      });
+    }
+    return { accounts: synced, grantedAccountCount: rawAccounts.length, demoAccountCount: demoAccounts.length, permissionScope };
+  } finally {
+    try { socket.close(1000, "Read-only sync complete"); } catch {}
+  }
+}
+
 /* =========================================
 CTRADER CONNECTION START
 ========================================= */
@@ -9548,25 +9657,9 @@ userId
     };
 }
 async function brokerGetCTraderSyncStatus(env, userId) {
-const connection = await env.DB.prepare(`SELECT account_id, environment, expires_at, created_at FROM ctrader_connections WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`).bind(userId).first();
-    if (!connection) {
-        return {
-            broker: "ctrader",
-            connected: false,
-            accountSyncAvailable: false,
-            message: "cTrader account is not connected."
-        };
-    }
-
-    return {
-        broker: "ctrader",
-        connected: true,
-        environment: connection.environment || "demo",
-        accountId: connection.account_id || null,
-        accountSyncAvailable: false,
-        message:
-            "OAuth connection exists. Live account synchronization requires the cTrader Open API connection adapter."
-    };
+  const connection = await env.DB.prepare(`SELECT environment, token_expires_at FROM ctrader_connections WHERE user_id = ? LIMIT 1`).bind(userId).first();
+  if (!connection) return { broker: "ctrader", connected: false, accountSyncAvailable: false, environment: "demo", message: "cTrader demo account is not connected." };
+  return { broker: "ctrader", connected: true, environment: "demo", tokenExpiresAt: connection.token_expires_at || null, accountSyncAvailable: true, executionEnabled: false, message: "cTrader demo Open API connected. Read-only account synchronization is available; order execution is disabled." };
 }
 async function brokerGetLatestAccounts(env, userId) {
 const result = await env.DB.prepare(`SELECT broker, account_id, account_type, currency, balance, equity, margin, free_margin, floating_pnl, leverage, environment, connection_status, source, synced_at FROM broker_account_snapshots WHERE user_id = ? AND id IN ( SELECT MAX(id) FROM broker_account_snapshots WHERE user_id = ? GROUP BY broker, account_id ) ORDER BY synced_at DESC`).bind(
@@ -9656,19 +9749,15 @@ const method = request.method.toUpperCase();
             path === "/api/brokers/ctrader/sync" &&
             method === "POST"
         ) {
-            const status = await brokerGetCTraderSyncStatus(
-                env,
-                user.id
-            );
-
-            return json({
-                ok: false,
-                broker: "ctrader",
-                accountSyncAvailable: false,
-                connection: status,
-                message:
-                    "The cTrader Open API account adapter is not yet implemented."
-            }, 501);
+            if (method !== "POST") return json({ ok: false, error: "Method not allowed." }, 405, { Allow: "POST" });
+            if (!env.CTRADER_CLIENT_ID || !env.CTRADER_CLIENT_SECRET || !env.CTRADER_TOKEN_ENCRYPTION_KEY) {
+                return json({ ok: false, error: "cTrader Open API server configuration is incomplete." }, 503);
+            }
+            const accessToken = await ctraderGetValidAccessToken(env, user.id);
+            const sync = await ctraderReadOnlySocketSync(env, accessToken);
+            for (const account of sync.accounts) await brokerSaveAccountSnapshot(env, user.id, account);
+            await brokerSaveSyncStatus(env, user.id, "ctrader", "connected");
+            return json({ ok: true, broker: "ctrader", environment: "demo", executionEnabled: false, permissionScope: sync.permissionScope, grantedAccountCount: sync.grantedAccountCount, demoAccountCount: sync.demoAccountCount, accounts: sync.accounts.map(({ accountId, accountType, currency, balance, leverage, brokerName }) => ({ accountId, accountType, currency, balance, leverage, brokerName })), syncedAt: brokerSyncNow() });
         }
 
         return json({
