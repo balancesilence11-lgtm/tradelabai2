@@ -1,4 +1,5 @@
-import DerivLivePanel from "./DerivLivePanel";import AuthGate from "./AuthGate";import TradingViewChart from "./TradingViewChart";import React, { useEffect, useMemo, useRef, useState } from 'react';
+import DerivLivePanel from "./DerivLivePanel";
+import CTraderReadOnlyPanel from "./CTraderReadOnlyPanel";import AuthGate from "./AuthGate";import TradingViewChart from "./TradingViewChart";import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import JSZip from 'jszip';
 import { analyzeMarketIntelligence, buildMarketIntelligenceExplanation } from './market-intelligence.js';
@@ -3251,7 +3252,7 @@ function BrokerConnectionsPage() {
         </div>
       </div>
 
-      <div className="dashboard-grid" style={{ marginTop: 18 }}>
+      <CTraderReadOnlyPanel />\n\n      <div className="dashboard-grid" style={{ marginTop: 18 }}>
         <div className="card">
           <div className="card-heading">
             <h3>Deriv Connection</h3>
