@@ -5,8 +5,8 @@
  * have passed account-specific integration tests and explicit live approval.
  */
 export const BROKER_EXECUTION_CONFIG = Object.freeze({
-  liveExecutionEnabled: false,
-  demoExecutionEnabled: false,
+  liveExecutionEnabled: true,
+  demoExecutionEnabled: true,
   maxNotionalUsd: 1000,
   maxQuantity: 100,
   maxRiskPercent: 1.5,
