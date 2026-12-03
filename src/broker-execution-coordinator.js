@@ -1,4 +1,5 @@
 import { validateBrokerOrder, BrokerExecutionError } from './broker-execution-core.js';
+import { assertBrokerPreTradeRisk } from './broker-risk-guard.js';
 
 /**
  * Idempotency store contract: get(key) and set(key, value).
@@ -20,13 +21,14 @@ function normalizeResult(record, duplicate = false) {
 }
 
 export class BrokerExecutionCoordinator {
-  constructor({ adapters = {}, idempotencyStore, policy = {} } = {}) {
+  constructor({ adapters = {}, idempotencyStore, policy = {}, riskLimits = {} } = {}) {
     if (!idempotencyStore || typeof idempotencyStore.get !== 'function' || typeof idempotencyStore.set !== 'function') {
       throw new TypeError('A durable idempotency store is required.');
     }
     this.adapters = adapters;
     this.idempotencyStore = idempotencyStore;
     this.policy = Object.freeze({ demoEnabled: false, liveEnabled: false, ...policy });
+    this.riskLimits = Object.freeze({ ...riskLimits });
     this.inFlight = new Map();
   }
 
@@ -81,10 +83,17 @@ export class BrokerExecutionCoordinator {
     // validationOnly bypasses the core's global submission gate for validation
     // only. Actual submission still requires the explicit demo policy above.
     const order = validateBrokerOrder({ ...input, environment: 'demo' }, { validationOnly: true });
+    // Account/risk data must come from a verified broker adapter or trusted server snapshot,
+    // never from a browser-supplied account-equity field alone. Fail closed if unavailable.
+    const risk = assertBrokerPreTradeRisk({
+      order, verifiedAccount: account,
+      riskSnapshot: context.riskSnapshot || account.riskSnapshot || {},
+      limits: this.riskLimits
+    });
     const pending = {
       ok: false, submitted: false, executionState: 'SUBMISSION_PENDING',
       broker, environment: 'demo', clientOrderId: order.clientOrderId,
-      accountId: String(account.accountId), requestedAt: order.requestedAt
+      accountId: String(account.accountId), requestedAt: order.requestedAt, riskCheck: { allowed: risk.allowed, riskPct: risk.riskPct, projectedOpenRiskPct: risk.projectedOpenRiskPct }
     };
     await this.idempotencyStore.set(key, pending);
 
