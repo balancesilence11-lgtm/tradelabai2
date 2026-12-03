@@ -9683,11 +9683,13 @@ async function brokerGetCTraderSyncStatus(env, userId) {
   return {
     broker: "ctrader", connected: true, environment: "demo",
     tokenExpiresAt: connection.token_expires_at || null,
-    accountSyncAvailable: true, executionEnabled: true, liveExecutionEnabled: String(env.CTRADER_LIVE_EXECUTION_ENABLED || "false").toLowerCase() === "true",
+    accountSyncAvailable: true, executionEnabled: false, liveExecutionEnabled: String(env.CTRADER_LIVE_EXECUTION_ENABLED || "false").toLowerCase() === "true",
+    permissionScope: "UNKNOWN",
+    executionBlocker: "PRE_TRADE_RISK_DATA_UNAVAILABLE",
     accountId: account?.account_id || null,
     lastSyncAt: account?.synced_at || null,
     message: account
-      ? "cTrader Demo 2672150 is connected, its account snapshot is saved, and user-submitted order execution is enabled."
+      ? "cTrader Demo 2672150 is connected and its account snapshot is saved. Order submission remains gated until trusted server-side risk metrics are available."
       : "cTrader OAuth connection is stored securely. Synchronize Demo account 2672150 to save its account snapshot."
   };
 }
@@ -9804,6 +9806,29 @@ const method = request.method.toUpperCase();
             if (!["BUY", "SELL"].includes(side) || !Number.isSafeInteger(symbolId) || symbolId <= 0) return json({ ok:false, error:"Valid BUY/SELL side and cTrader symbol ID are required." }, 400);
             if (!Number.isFinite(lots) || lots <= 0 || lots > 1) return json({ ok:false, error:"Order volume must be greater than zero and no more than 1.00 lot per request." }, 400);
             if (!Number.isFinite(stopLoss) || stopLoss <= 0 || (takeProfit !== null && (!Number.isFinite(takeProfit) || takeProfit <= 0))) return json({ ok:false, error:"A valid protective stop-loss is mandatory; take-profit must be positive when supplied." }, 400);
+
+            // Validate the order structure using the shared execution core before any reservation or broker call.
+            let validatedOrder;
+            try {
+              validatedOrder = validateBrokerOrder({
+                broker: "ctrader", environment, symbol: String(body.symbol || `CTRADER_${symbolId}`),
+                side, orderType: "MARKET", quantity: lots, stopLoss, takeProfit,
+                clientOrderId, accountEquity: null, riskPercent: null,
+                estimatedRiskUsd: null, estimatedNotionalUsd: null
+              }, { validationOnly: true });
+            } catch (validationError) {
+              return json({ ok:false, code:validationError.code || "ORDER_INVALID", error:validationError.message || "Order validation failed." }, validationError.status || 422);
+            }
+
+            // Fail closed until trusted server-side daily-loss, open-risk, peak-equity,
+            // instrument contract-value and stop-distance calculations are available.
+            // Never trust browser-supplied risk/notional estimates for real-money execution.
+            const accountSnapshot = await env.DB.prepare(`SELECT account_id, environment, equity, balance, currency, synced_at FROM broker_account_snapshots WHERE user_id = ? AND broker = 'ctrader' AND account_id = ? AND environment = ? ORDER BY synced_at DESC LIMIT 1`).bind(user.id, accountId, environment).first();
+            const snapshotAgeMs = accountSnapshot?.synced_at ? Date.now() - Date.parse(accountSnapshot.synced_at) : Infinity;
+            if (!accountSnapshot || !Number.isFinite(snapshotAgeMs) || snapshotAgeMs < 0 || snapshotAgeMs > 300000 || !(Number(accountSnapshot.equity || accountSnapshot.balance) > 0)) {
+              return json({ ok:false, code:"VERIFIED_ACCOUNT_SNAPSHOT_REQUIRED", error:"Order blocked: a fresh (under 5 minutes), verified cTrader account snapshot for this exact account and environment is required. Synchronize the selected account first." }, 403);
+            }
+            return json({ ok:false, code:"PRE_TRADE_RISK_DATA_UNAVAILABLE", error:"Order blocked safely: server-verified daily loss, aggregate open risk, peak equity, instrument contract value, stop-distance monetary risk and USD notional are not yet connected to this Worker route. No broker order was submitted. Live execution policy may be enabled, but the risk gate remains closed until these trusted metrics are integrated." }, 403);
 
             // D1-backed idempotency: a timed-out request must never be blindly resubmitted.
             await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ctrader_execution_orders (
