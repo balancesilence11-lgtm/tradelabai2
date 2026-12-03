@@ -3652,11 +3652,31 @@ async function ctraderReadOnlySocketSync(env, accessToken) {
     if (permissionScope !== "SCOPE_TRADE") throw new Error(`cTrader returned ${permissionScope}. Trading permission is required. Reauthorize and explicitly approve Trading access in cTrader ID; revoke the old view-only authorization first if necessary.`);
     const rawAccounts = Array.isArray(accountList.ctidTraderAccount) ? accountList.ctidTraderAccount : [];
     if (rawAccounts.length > 20) throw new Error("cTrader returned more than 20 accounts; account sync safety limit reached.");
-    // Fail closed: an account must be explicitly identified by cTrader as demo.
-    const demoAccounts = rawAccounts.filter(account => account && account.isLive === false && String(account.ctidTraderAccountId || "") === "2672150");
+    // Only the pre-approved account ID is eligible. cTrader documents isLive as
+    // optional, so a JSON response may omit it when false. Never accept a
+    // different account; when isLive is omitted, the successful account-auth
+    // handshake below against the DEMO endpoint is the environment check.
+    const approvedAccount = rawAccounts.find(account =>
+      account && String(account.ctidTraderAccountId || "") === "2672150"
+    );
+    if (!approvedAccount) {
+      const returned = rawAccounts.map(account => {
+        const id = String(account?.ctidTraderAccountId || "unknown");
+        const env = account?.isLive === true ? "live" : account?.isLive === false ? "demo" : "unspecified";
+        return `${id} (${env})`;
+      });
+      throw new Error(`The authorized cTrader token does not grant approved Demo account 2672150. cTrader returned ${rawAccounts.length} account(s): ${returned.length ? returned.join(", ") : "none"}. Reauthorize the correct cTrader ID and explicitly grant account 2672150. No other account was accepted.`);
+    }
+    if (approvedAccount.isLive === true) {
+      throw new Error("cTrader identifies approved account 2672150 as LIVE. It was rejected; only its Demo environment is permitted.");
+    }
+    const demoAccounts = [approvedAccount];
     const synced = [];
     for (const account of demoAccounts) {
       const accountId = String(account.ctidTraderAccountId);
+      // This socket is connected only to wss://demo.ctraderapi.com:5036.
+      // Successful account authorization confirms the selected account is
+      // accepted by the Demo environment before any snapshot is persisted.
       await send(2102, { ctidTraderAccountId: accountId, accessToken }, 2103);
       const traderResponse = await send(2121, { ctidTraderAccountId: accountId }, 2122);
       const trader = traderResponse.trader || traderResponse;
