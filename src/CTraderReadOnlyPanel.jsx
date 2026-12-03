@@ -32,6 +32,9 @@ export default function CTraderReadOnlyPanel() {
       setStatus({
         loading: false,
         connected: Boolean(connection.connected),
+        permissionScope: connection.permissionScope || null,
+        executionEnabled: connection.executionEnabled === true,
+        liveExecutionEnabled: connection.liveExecutionEnabled === true,
         message: connection.message || "cTrader connection status loaded.",
         tokenExpiresAt: connection.tokenExpiresAt || null,
         lastSyncAt: connection.lastSyncAt || approved?.synced_at || null,
@@ -127,7 +130,7 @@ export default function CTraderReadOnlyPanel() {
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
         <div>
           <h3 style={{ margin: "0 0 5px" }}>cTrader Open API</h3>
-          <div style={{ color: "#64748b", fontSize: 13 }}>cTrader Open API · OAuth trading scope · account sync and user-submitted execution.</div>
+          <div style={{ color: "#64748b", fontSize: 13 }}>Permission: {status.permissionScope || "not yet verified"} · Order gate: {status.executionEnabled ? "open" : "closed pending trusted risk data"}.</div>
         </div>
         <span style={{ borderRadius: 20, padding: "6px 10px", fontSize: 11, fontWeight: 800, background: status.connected ? "#dcfce7" : "#f1f5f9", color: status.connected ? "#166534" : "#475569" }}>
           {status.loading ? "CHECKING" : status.connected ? "OAUTH CONNECTED" : "NOT CONNECTED"}
@@ -151,7 +154,7 @@ export default function CTraderReadOnlyPanel() {
       {notice && <p role="status" style={{ color: "#166534", fontSize: 13, marginBottom: 0 }}>{notice}</p>}
       {error && <p role="alert" style={{ color: "#b91c1c", fontSize: 13, marginBottom: 0 }}>{error}</p>}
       <div style={{ marginTop: 18, padding: 16, border: "1px solid #fca5a5", borderRadius: 12, background: "#fff7f7" }}>
-        <h4 style={{ margin: "0 0 10px", color: "#991b1b" }}>cTrader Order Execution — Enabled</h4>
+        <h4 style={{ margin: "0 0 10px", color: "#991b1b" }}>cTrader Order Ticket — Risk Gate Protected</h4>
         <p style={{ fontSize: 12, color: "#7f1d1d", marginTop: 0 }}>Manual order ticket. Demo and Live accounts are supported when authorized by cTrader. Every order requires a protective stop-loss, explicit confirmation and a unique idempotency ID. Max 1.00 lot per request.</p>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(135px,1fr))", gap: 8 }}>
           <label style={{ fontSize: 12 }}>Account ID<input value={order.accountId} onChange={e => setOrder(v => ({ ...v, accountId: e.target.value }))} style={{ display: "block", width: "100%", boxSizing: "border-box", padding: 8, marginTop: 4 }} /></label>
