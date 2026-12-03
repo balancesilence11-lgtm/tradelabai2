@@ -90,6 +90,9 @@ export function validateBrokerOrder(input, options = {}) {
   }
   if (estimatedRiskUsd !== null && !finitePositive(estimatedRiskUsd)) throw new BrokerExecutionError('ESTIMATED_RISK_INVALID', 'Estimated monetary risk must be positive.');
   if (estimatedNotionalUsd !== null && !finitePositive(estimatedNotionalUsd)) throw new BrokerExecutionError('ESTIMATED_NOTIONAL_INVALID', 'Estimated order notional must be positive.');
+  if (estimatedNotionalUsd !== null && estimatedNotionalUsd > BROKER_EXECUTION_CONFIG.maxNotionalUsd) {
+    throw new BrokerExecutionError('NOTIONAL_LIMIT_EXCEEDED', `Estimated order notional exceeds the USD ${BROKER_EXECUTION_CONFIG.maxNotionalUsd} per-order limit.`);
+  }
   if (accountEquity !== null && estimatedRiskUsd !== null && estimatedRiskUsd > accountEquity * BROKER_EXECUTION_CONFIG.maxRiskPercent / 100) {
     throw new BrokerExecutionError('RISK_LIMIT_EXCEEDED', 'Estimated loss exceeds the configured account-equity risk limit.');
   }
