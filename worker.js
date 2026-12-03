@@ -3582,11 +3582,11 @@ async function ctraderDecrypt(env, encoded) {
   return new TextDecoder().decode(plaintext);
 }
 
-async function ctraderGetValidAccessToken(env, userId) {
+async function ctraderGetValidAccessToken(env, userId, forceRefresh = false) {
   const connection = await env.DB.prepare(`SELECT access_token, refresh_token, token_expires_at FROM ctrader_connections WHERE user_id = ? LIMIT 1`).bind(userId).first();
   if (!connection?.access_token || !connection?.refresh_token) throw new Error("cTrader is not connected. Connect your demo account first.");
   const expiresAt = Date.parse(connection.token_expires_at || "");
-  if (Number.isFinite(expiresAt) && expiresAt > Date.now() + 300000) {
+  if (!forceRefresh && Number.isFinite(expiresAt) && expiresAt > Date.now() + 300000) {
     return await ctraderDecrypt(env, connection.access_token);
   }
   const refreshToken = await ctraderDecrypt(env, connection.refresh_token);
@@ -9782,8 +9782,18 @@ const method = request.method.toUpperCase();
             if (!env.CTRADER_CLIENT_ID || !env.CTRADER_CLIENT_SECRET || !env.CTRADER_TOKEN_ENCRYPTION_KEY) {
                 return json({ ok: false, error: "cTrader Open API server configuration is incomplete." }, 503);
             }
-            const accessToken = await ctraderGetValidAccessToken(env, user.id);
-            const sync = await ctraderReadOnlySocketSync(env, accessToken);
+            let accessToken = await ctraderGetValidAccessToken(env, user.id);
+            let sync;
+            try {
+                sync = await ctraderReadOnlySocketSync(env, accessToken);
+            } catch (syncError) {
+                const authFailure = /invalid access token|access token.*invalid|token expired|unauthori[sz]ed|authentication failed/i.test(String(syncError?.message || syncError));
+                if (!authFailure) throw syncError;
+                // cTrader can reject a token before its stored expiry timestamp. Force one
+                // refresh using the encrypted refresh token, persist the rotated pair, retry once.
+                accessToken = await ctraderGetValidAccessToken(env, user.id, true);
+                sync = await ctraderReadOnlySocketSync(env, accessToken);
+            }
             for (const account of sync.accounts) await brokerSaveAccountSnapshot(env, user.id, account);
             await brokerSaveSyncStatus(env, user.id, "ctrader", "connected");
             return json({ ok: true, broker: "ctrader", environment: "demo", executionEnabled: false, permissionScope: sync.permissionScope, grantedAccountCount: sync.grantedAccountCount, demoAccountCount: sync.demoAccountCount, accounts: sync.accounts.map(({ accountId, accountType, currency, balance, equity, floatingPnl, leverage, brokerName }) => ({ accountId, accountType, currency, balance, equity, floatingPnl, leverage, brokerName })), syncedAt: brokerSyncNow() });
