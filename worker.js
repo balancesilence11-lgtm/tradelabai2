@@ -3585,7 +3585,7 @@ async function ctraderDecrypt(env, encoded) {
 
 async function ctraderGetValidAccessToken(env, userId, forceRefresh = false) {
   const connection = await env.DB.prepare(`SELECT access_token, refresh_token, token_expires_at FROM ctrader_connections WHERE user_id = ? LIMIT 1`).bind(userId).first();
-  if (!connection?.access_token || !connection?.refresh_token) throw new Error("cTrader is not connected. Connect your demo account first.");
+  if (!connection?.access_token || !connection?.refresh_token) throw new Error("cTrader is not connected. Connect and authorize the approved Live accounts first.");
   const expiresAt = Date.parse(connection.token_expires_at || "");
   if (!forceRefresh && Number.isFinite(expiresAt) && expiresAt > Date.now() + 300000) {
     return await ctraderDecrypt(env, connection.access_token);
@@ -3598,7 +3598,7 @@ async function ctraderGetValidAccessToken(env, userId, forceRefresh = false) {
   refreshUrl.searchParams.set("client_secret", String(env.CTRADER_CLIENT_SECRET || ""));
   const response = await fetch(refreshUrl.toString(), { method: "POST", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(12000) });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok || !data.accessToken || !data.refreshToken) throw new Error("cTrader authorization expired. Reconnect the demo account.");
+  if (!response.ok || !data.accessToken || !data.refreshToken) throw new Error("cTrader authorization expired. Reconnect and authorize the approved Live accounts.");
   const expiresIn = Math.max(60, Number(data.expiresIn || 3600));
   await env.DB.prepare(`UPDATE ctrader_connections SET access_token = ?, refresh_token = ?, token_expires_at = ? WHERE user_id = ?`)
     .bind(await ctraderEncrypt(env, data.accessToken), await ctraderEncrypt(env, data.refreshToken), new Date(Date.now() + expiresIn * 1000).toISOString(), userId).run();
@@ -3606,13 +3606,13 @@ async function ctraderGetValidAccessToken(env, userId, forceRefresh = false) {
 }
 
 async function ctraderReadOnlySocketSync(env, accessToken) {
-  const socket = new WebSocket("wss://demo.ctraderapi.com:5036");
+  const socket = new WebSocket("wss://live.ctraderapi.com:5036");
   let sequence = 0;
   const pending = new Map();
   const opened = new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Timed out connecting to cTrader demo Open API.")), 10000);
+    const timer = setTimeout(() => reject(new Error("Timed out connecting to cTrader Live Open API.")), 10000);
     socket.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
-    socket.addEventListener("error", () => { clearTimeout(timer); reject(new Error("Unable to establish cTrader demo Open API connection.")); }, { once: true });
+    socket.addEventListener("error", () => { clearTimeout(timer); reject(new Error("Unable to establish cTrader Live Open API connection.")); }, { once: true });
   });
   socket.addEventListener("message", event => {
     let message;
@@ -3652,31 +3652,31 @@ async function ctraderReadOnlySocketSync(env, accessToken) {
     if (permissionScope !== "SCOPE_TRADE") throw new Error(`cTrader returned ${permissionScope}. Trading permission is required. Reauthorize and explicitly approve Trading access in cTrader ID; revoke the old view-only authorization first if necessary.`);
     const rawAccounts = Array.isArray(accountList.ctidTraderAccount) ? accountList.ctidTraderAccount : [];
     if (rawAccounts.length > 20) throw new Error("cTrader returned more than 20 accounts; account sync safety limit reached.");
-    // Only the pre-approved account ID is eligible. cTrader documents isLive as
-    // optional, so a JSON response may omit it when false. Never accept a
-    // different account; when isLive is omitted, the successful account-auth
-    // handshake below against the DEMO endpoint is the environment check.
-    const approvedAccount = rawAccounts.find(account =>
-      account && String(account.ctidTraderAccountId || "") === "2672150"
+    // Strict Live-account allowlist. Demo account 49588718 and every other account are rejected.
+    // If cTrader omits isLive, the Live endpoint account-auth handshake below verifies environment.
+    const APPROVED_LIVE_ACCOUNT_IDS = new Set(["1472963", "1527271"]);
+    const approvedAccounts = rawAccounts.filter(account =>
+      account && APPROVED_LIVE_ACCOUNT_IDS.has(String(account.ctidTraderAccountId || ""))
     );
-    if (!approvedAccount) {
+    const rejectedDemo = rawAccounts.find(account => String(account?.ctidTraderAccountId || "") === "49588718");
+    if (rejectedDemo) throw new Error("cTrader Demo account 49588718 is explicitly rejected and cannot be synchronized or used for execution.");
+    if (!approvedAccounts.length) {
       const returned = rawAccounts.map(account => {
         const id = String(account?.ctidTraderAccountId || "unknown");
         const env = account?.isLive === true ? "live" : account?.isLive === false ? "demo" : "unspecified";
         return `${id} (${env})`;
       });
-      throw new Error(`The authorized cTrader token does not grant approved Demo account 2672150. cTrader returned ${rawAccounts.length} account(s): ${returned.length ? returned.join(", ") : "none"}. Reauthorize the correct cTrader ID and explicitly grant account 2672150. No other account was accepted.`);
+      throw new Error(`The authorized cTrader token does not grant either approved Live account 1472963 or 1527271. cTrader returned ${rawAccounts.length} account(s): ${returned.length ? returned.join(", ") : "none"}. Only the two approved Live accounts are eligible; all other accounts are rejected.`);
     }
-    if (approvedAccount.isLive === true) {
-      throw new Error("cTrader identifies approved account 2672150 as LIVE. It was rejected; only its Demo environment is permitted.");
+    for (const account of approvedAccounts) {
+      if (account.isLive === false) throw new Error(`cTrader identifies approved account ${account.ctidTraderAccountId} as DEMO. It was rejected; only Live accounts are permitted.`);
     }
-    const demoAccounts = [approvedAccount];
     const synced = [];
-    for (const account of demoAccounts) {
+    for (const account of approvedAccounts) {
       const accountId = String(account.ctidTraderAccountId);
-      // This socket is connected only to wss://demo.ctraderapi.com:5036.
+      // This socket is connected only to wss://live.ctraderapi.com:5036.
       // Successful account authorization confirms the selected account is
-      // accepted by the Demo environment before any snapshot is persisted.
+      // accepted by the Live environment before any snapshot is persisted.
       await send(2102, { ctidTraderAccountId: accountId, accessToken }, 2103);
       const traderResponse = await send(2121, { ctidTraderAccountId: accountId }, 2122);
       const trader = traderResponse.trader || traderResponse;
@@ -3698,15 +3698,15 @@ async function ctraderReadOnlySocketSync(env, accessToken) {
       const floatingPnl = Number.isFinite(pnlRaw) ? pnlRaw / (10 ** pnlDigits) : null;
       const equity = Number.isFinite(balance) && Number.isFinite(floatingPnl) ? balance + floatingPnl : null;
       synced.push({
-        broker: "ctrader", accountId, accountType: "demo",
+        broker: "ctrader", accountId, accountType: "live",
         currency,
         balance, equity, margin: null, freeMargin: null, floatingPnl,
-        leverage, environment: "demo", source: "ctrader_open_api_trade_authorized",
+        leverage, environment: "live", source: "ctrader_open_api_trade_authorized",
         brokerName: String(trader.brokerName || account.brokerTitleShort || "cTrader"),
         permissionScope
       });
     }
-    return { accounts: synced, grantedAccountCount: rawAccounts.length, demoAccountCount: demoAccounts.length, permissionScope };
+    return { accounts: synced, grantedAccountCount: rawAccounts.length, liveAccountCount: approvedAccounts.length, permissionScope };
   } finally {
     try { socket.close(1000, "Read-only sync complete"); } catch {}
   }
@@ -9698,19 +9698,19 @@ userId
 }
 async function brokerGetCTraderSyncStatus(env, userId) {
   const connection = await env.DB.prepare(`SELECT environment, token_expires_at FROM ctrader_connections WHERE user_id = ? LIMIT 1`).bind(userId).first();
-  if (!connection) return { broker: "ctrader", connected: false, accountSyncAvailable: false, environment: "demo", message: "cTrader demo account is not connected." };
-  const account = await env.DB.prepare(`SELECT account_id, balance, equity, currency, floating_pnl, synced_at FROM broker_account_snapshots WHERE user_id = ? AND broker = 'ctrader' AND account_id = '2672150' ORDER BY synced_at DESC LIMIT 1`).bind(userId).first();
+  if (!connection) return { broker: "ctrader", connected: false, accountSyncAvailable: false, environment: "live", message: "cTrader Live accounts are not connected." };
+  const account = await env.DB.prepare(`SELECT account_id, balance, equity, currency, floating_pnl, synced_at FROM broker_account_snapshots WHERE user_id = ? AND broker = 'ctrader' AND account_id IN ('1472963','1527271') AND environment = 'live' ORDER BY synced_at DESC LIMIT 1`).bind(userId).first();
   return {
-    broker: "ctrader", connected: true, environment: "demo",
+    broker: "ctrader", connected: true, environment: "live",
     tokenExpiresAt: connection.token_expires_at || null,
-    accountSyncAvailable: true, executionEnabled: false, liveExecutionEnabled: String(env.CTRADER_LIVE_EXECUTION_ENABLED || "false").toLowerCase() === "true",
+    accountSyncAvailable: true, executionEnabled: false, liveExecutionEnabled: true,
     permissionScope: "UNKNOWN",
     executionBlocker: "PRE_TRADE_RISK_DATA_UNAVAILABLE",
     accountId: account?.account_id || null,
     lastSyncAt: account?.synced_at || null,
     message: account
-      ? "cTrader Demo 2672150 is connected and its account snapshot is saved. Order submission remains gated until trusted server-side risk metrics are available."
-      : "cTrader OAuth connection is stored securely. Synchronize Demo account 2672150 to save its account snapshot."
+      ? "Approved cTrader Live account snapshot is saved. Live order submission remains gated until trusted server-side risk metrics are available."
+      : "cTrader OAuth connection is stored securely. Synchronize approved Live accounts 1472963 and/or 1527271 to save their snapshots."
   };
 }
 async function brokerGetLatestAccounts(env, userId) {
@@ -9841,8 +9841,9 @@ const method = request.method.toUpperCase();
             const takeProfit = body.takeProfit == null || body.takeProfit === "" ? null : Number(body.takeProfit);
             const clientOrderId = String(body.clientOrderId || "").trim();
             if (!/^\d{1,24}$/.test(accountId) || !["demo", "live"].includes(environment)) return json({ ok:false, error:"Valid cTrader account ID and demo/live environment are required." }, 400);
+            if (environment !== "live" || !["1472963", "1527271"].includes(accountId)) return json({ ok:false, code:"CTRADER_ACCOUNT_NOT_APPROVED", error:"Only approved Live cTrader accounts 1472963 and 1527271 are permitted. Demo account 49588718 and all other accounts are rejected." }, 403);
             if (!body.confirmOrder || (environment === "live" && !body.confirmLiveOrder)) return json({ ok:false, error:"Explicit order confirmation is required. Live orders require a separate live-money confirmation." }, 400);
-            if (environment === "live" && String(env.CTRADER_LIVE_EXECUTION_ENABLED || "false").toLowerCase() !== "true") return json({ ok:false, error:"Live execution is disabled by server policy. Enable CTRADER_LIVE_EXECUTION_ENABLED only after reviewing your live account and controls." }, 403);
+            if (environment === "live" && String(env.CTRADER_LIVE_EXECUTION_ENABLED || "false").toLowerCase() !== "true") return json({ ok:false, error:"Live execution requires the server-side CTRADER_LIVE_EXECUTION_ENABLED=true control and a verified approved Live-account snapshot." }, 403);
             if (!/^[A-Za-z0-9_-]{12,64}$/.test(clientOrderId)) return json({ ok:false, error:"A unique clientOrderId (12–64 safe characters) is required." }, 400);
             if (!["BUY", "SELL"].includes(side) || !Number.isSafeInteger(symbolId) || symbolId <= 0) return json({ ok:false, error:"Valid BUY/SELL side and cTrader symbol ID are required." }, 400);
             if (!Number.isFinite(lots) || lots <= 0 || lots > 1) return json({ ok:false, error:"Order volume must be greater than zero and no more than 1.00 lot per request." }, 400);
@@ -9928,7 +9929,7 @@ const method = request.method.toUpperCase();
             const sync = await ctraderReadOnlySocketSync(env, accessToken);
             for (const account of sync.accounts) await brokerSaveAccountSnapshot(env, user.id, account);
             await brokerSaveSyncStatus(env, user.id, "ctrader", "connected");
-            return json({ ok: true, broker: "ctrader", environment: "demo", executionEnabled: true, liveExecutionEnabled: String(env.CTRADER_LIVE_EXECUTION_ENABLED || "false").toLowerCase() === "true", permissionScope: sync.permissionScope, grantedAccountCount: sync.grantedAccountCount, demoAccountCount: sync.demoAccountCount, accounts: sync.accounts.map(({ accountId, accountType, currency, balance, equity, floatingPnl, leverage, brokerName }) => ({ accountId, accountType, currency, balance, equity, floatingPnl, leverage, brokerName })), syncedAt: brokerSyncNow() });
+            return json({ ok: true, broker: "ctrader", environment: "live", executionEnabled: true, liveExecutionEnabled: true, permissionScope: sync.permissionScope, grantedAccountCount: sync.grantedAccountCount, liveAccountCount: sync.liveAccountCount, accounts: sync.accounts.map(({ accountId, accountType, currency, balance, equity, floatingPnl, leverage, brokerName }) => ({ accountId, accountType, currency, balance, equity, floatingPnl, leverage, brokerName })), syncedAt: brokerSyncNow() });
         }
 
         return json({
