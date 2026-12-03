@@ -2,6 +2,7 @@ import { handleMarketIntelligence } from "./phase2_market_intelligence.js";
 import { validateSignalRecord, resolveSignalOutcome } from "./src/signal-validation.js";
 import { constantTimeEqual, isValidEmail, readJsonLimited } from "./src/security-hardening.js";
 import { validateBrokerOrder } from "./src/broker-execution-core.js";
+import { normalizeCTraderPermissionScope } from "./src/ctrader-permissions.js";
 /*
  * TradeLab AI — Phase 2 Market Intelligence (additive module)
  * Requires existing Cloudflare Worker bindings: DB (D1), FINNHUB_API_KEY.
@@ -3582,11 +3583,11 @@ async function ctraderDecrypt(env, encoded) {
   return new TextDecoder().decode(plaintext);
 }
 
-async function ctraderGetValidAccessToken(env, userId) {
+async function ctraderGetValidAccessToken(env, userId, forceRefresh = false) {
   const connection = await env.DB.prepare(`SELECT access_token, refresh_token, token_expires_at FROM ctrader_connections WHERE user_id = ? LIMIT 1`).bind(userId).first();
   if (!connection?.access_token || !connection?.refresh_token) throw new Error("cTrader is not connected. Connect your demo account first.");
   const expiresAt = Date.parse(connection.token_expires_at || "");
-  if (Number.isFinite(expiresAt) && expiresAt > Date.now() + 300000) {
+  if (!forceRefresh && Number.isFinite(expiresAt) && expiresAt > Date.now() + 300000) {
     return await ctraderDecrypt(env, connection.access_token);
   }
   const refreshToken = await ctraderDecrypt(env, connection.refresh_token);
@@ -3647,8 +3648,8 @@ async function ctraderReadOnlySocketSync(env, accessToken) {
     await opened;
     await send(2100, { clientId: String(env.CTRADER_CLIENT_ID || "").trim(), clientSecret: String(env.CTRADER_CLIENT_SECRET) }, 2101);
     const accountList = await send(2149, { accessToken }, 2150);
-    const permissionScope = String(accountList.permissionScope || "").toUpperCase();
-    if (permissionScope !== "SCOPE_TRADE") throw new Error("cTrader token does not have SCOPE_TRADE. Reauthorize with Trading access before submitting orders.");
+    const permissionScope = normalizeCTraderPermissionScope(accountList.permissionScope);
+    if (permissionScope !== "SCOPE_TRADE") throw new Error(`cTrader returned ${permissionScope}. Trading permission is required. Reauthorize and explicitly approve Trading access in cTrader ID; revoke the old view-only authorization first if necessary.`);
     const rawAccounts = Array.isArray(accountList.ctidTraderAccount) ? accountList.ctidTraderAccount : [];
     if (rawAccounts.length > 20) throw new Error("cTrader returned more than 20 accounts; account sync safety limit reached.");
     // Fail closed: an account must be explicitly identified by cTrader as demo.
@@ -3680,7 +3681,7 @@ async function ctraderReadOnlySocketSync(env, accessToken) {
         broker: "ctrader", accountId, accountType: "demo",
         currency,
         balance, equity, margin: null, freeMargin: null, floatingPnl,
-        leverage, environment: "demo", source: "ctrader_open_api_trading_scope",
+        leverage, environment: "demo", source: "ctrader_open_api_trade_authorized",
         brokerName: String(trader.brokerName || account.brokerTitleShort || "cTrader"),
         permissionScope
       });
@@ -9682,11 +9683,11 @@ async function brokerGetCTraderSyncStatus(env, userId) {
   return {
     broker: "ctrader", connected: true, environment: "demo",
     tokenExpiresAt: connection.token_expires_at || null,
-    accountSyncAvailable: true, executionEnabled: false,
+    accountSyncAvailable: true, executionEnabled: true, liveExecutionEnabled: String(env.CTRADER_LIVE_EXECUTION_ENABLED || "false").toLowerCase() === "true",
     accountId: account?.account_id || null,
     lastSyncAt: account?.synced_at || null,
     message: account
-      ? "cTrader Demo 2672150 is connected and its read-only account snapshot is saved."
+      ? "cTrader Demo 2672150 is connected, its account snapshot is saved, and user-submitted order execution is enabled."
       : "cTrader OAuth connection is stored securely. Synchronize Demo account 2672150 to save its account snapshot."
   };
 }
@@ -9773,6 +9774,81 @@ const method = request.method.toUpperCase();
             });
         }
 
+        // GET /api/brokers/ctrader/order?clientOrderId=... — retrieve the persisted order outcome.
+        if (path === "/api/brokers/ctrader/order" && method === "GET") {
+            const clientOrderId = String(url.searchParams.get("clientOrderId") || "").trim();
+            if (!/^[A-Za-z0-9_-]{12,64}$/.test(clientOrderId)) return json({ ok:false, error:"A valid clientOrderId is required." }, 400);
+            const record = await env.DB.prepare(`SELECT client_order_id, account_id, environment, side, symbol_id, lots, status, broker_order_id, result_json, error_message, created_at, updated_at FROM ctrader_execution_orders WHERE user_id = ? AND client_order_id = ? LIMIT 1`).bind(user.id, clientOrderId).first();
+            if (!record) return json({ ok:false, error:"No order record was found for this clientOrderId." }, 404);
+            return json({ ok:true, order:{ ...record, result:record.result_json ? JSON.parse(record.result_json) : null } });
+        }
+
+        // POST /api/brokers/ctrader/order — authenticated, user-confirmed and idempotent order submission.
+        if (path === "/api/brokers/ctrader/order" && method === "POST") {
+            if (!env.CTRADER_CLIENT_ID || !env.CTRADER_CLIENT_SECRET || !env.CTRADER_TOKEN_ENCRYPTION_KEY) {
+                return json({ ok: false, error: "cTrader Open API server configuration is incomplete." }, 503);
+            }
+            const body = await request.json().catch(() => ({}));
+            const accountId = String(body.accountId || "").trim();
+            const environment = String(body.environment || "demo").toLowerCase();
+            const side = String(body.side || "").toUpperCase();
+            const symbolId = Number(body.symbolId);
+            const lots = Number(body.lots);
+            const stopLoss = Number(body.stopLoss);
+            const takeProfit = body.takeProfit == null || body.takeProfit === "" ? null : Number(body.takeProfit);
+            const clientOrderId = String(body.clientOrderId || "").trim();
+            if (!/^\d{1,24}$/.test(accountId) || !["demo", "live"].includes(environment)) return json({ ok:false, error:"Valid cTrader account ID and demo/live environment are required." }, 400);
+            if (!body.confirmOrder || (environment === "live" && !body.confirmLiveOrder)) return json({ ok:false, error:"Explicit order confirmation is required. Live orders require a separate live-money confirmation." }, 400);
+            if (environment === "live" && String(env.CTRADER_LIVE_EXECUTION_ENABLED || "false").toLowerCase() !== "true") return json({ ok:false, error:"Live execution is disabled by server policy. Enable CTRADER_LIVE_EXECUTION_ENABLED only after reviewing your live account and controls." }, 403);
+            if (!/^[A-Za-z0-9_-]{12,64}$/.test(clientOrderId)) return json({ ok:false, error:"A unique clientOrderId (12–64 safe characters) is required." }, 400);
+            if (!["BUY", "SELL"].includes(side) || !Number.isSafeInteger(symbolId) || symbolId <= 0) return json({ ok:false, error:"Valid BUY/SELL side and cTrader symbol ID are required." }, 400);
+            if (!Number.isFinite(lots) || lots <= 0 || lots > 1) return json({ ok:false, error:"Order volume must be greater than zero and no more than 1.00 lot per request." }, 400);
+            if (!Number.isFinite(stopLoss) || stopLoss <= 0 || (takeProfit !== null && (!Number.isFinite(takeProfit) || takeProfit <= 0))) return json({ ok:false, error:"A valid protective stop-loss is mandatory; take-profit must be positive when supplied." }, 400);
+
+            // D1-backed idempotency: a timed-out request must never be blindly resubmitted.
+            await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ctrader_execution_orders (
+              id TEXT PRIMARY KEY, user_id TEXT NOT NULL, client_order_id TEXT NOT NULL,
+              account_id TEXT NOT NULL, environment TEXT NOT NULL, side TEXT NOT NULL,
+              symbol_id INTEGER NOT NULL, lots REAL NOT NULL, status TEXT NOT NULL,
+              broker_order_id TEXT, result_json TEXT, error_message TEXT,
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+              UNIQUE(user_id, client_order_id)
+            )`).run();
+            const prior = await env.DB.prepare(`SELECT * FROM ctrader_execution_orders WHERE user_id = ? AND client_order_id = ? LIMIT 1`).bind(user.id, clientOrderId).first();
+            if (prior) {
+              return json({ ok: prior.status === "BROKER_ACCEPTED", duplicate: true, executionState: prior.status, clientOrderId,
+                brokerOrderId: prior.broker_order_id || null,
+                orderResult: prior.result_json ? JSON.parse(prior.result_json) : null,
+                error: prior.error_message || (prior.status === "SUBMISSION_UNKNOWN" ? "The prior submission outcome is unknown. Check cTrader order history; do not retry with a new ID until reconciled." : "This client order ID has already been processed.") }, prior.status === "BROKER_ACCEPTED" ? 200 : 409);
+            }
+            const now = new Date().toISOString();
+            const executionId = crypto.randomUUID();
+            await env.DB.prepare(`INSERT OR IGNORE INTO ctrader_execution_orders
+              (id,user_id,client_order_id,account_id,environment,side,symbol_id,lots,status,created_at,updated_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?)`).bind(executionId,user.id,clientOrderId,accountId,environment,side,symbolId,lots,"SUBMISSION_PENDING",now,now).run();
+            const reserved = await env.DB.prepare(`SELECT id,status FROM ctrader_execution_orders WHERE user_id = ? AND client_order_id = ? LIMIT 1`).bind(user.id,clientOrderId).first();
+            if (!reserved || reserved.id !== executionId) return json({ ok:false, duplicate:true, executionState:reserved?.status || "SUBMISSION_PENDING", clientOrderId, error:"This client order ID is already reserved. Reconcile its status before proceeding." }, 409);
+
+            try {
+              const accessToken = await ctraderGetValidAccessToken(env, user.id);
+              const result = await ctraderPlaceOrder(env, accessToken, { accountId, environment, side, symbolId, volume:Math.round(lots * 100000 * 100), lots, stopLoss, takeProfit, clientOrderId });
+              const brokerOrderId = String(result.brokerOrderId || "");
+              if (result.brokerAccepted !== true || !brokerOrderId) {
+                const state = result.executionState === "BROKER_REJECTED" ? "BROKER_REJECTED" : "SUBMISSION_UNKNOWN";
+                const message = result.message || "cTrader did not return a definitive order acknowledgement. Reconcile broker history before retrying.";
+                await env.DB.prepare(`UPDATE ctrader_execution_orders SET status=?, result_json=?, error_message=?, updated_at=? WHERE id=?`).bind(state,JSON.stringify(result),message,new Date().toISOString(),executionId).run();
+                return json({ ok:false, broker:"ctrader", environment, accountId, clientOrderId, executionState:state, orderResult:result, error:message }, state === "BROKER_REJECTED" ? 422 : 502);
+              }
+              await env.DB.prepare(`UPDATE ctrader_execution_orders SET status='BROKER_ACCEPTED', broker_order_id=?, result_json=?, updated_at=? WHERE id=?`).bind(brokerOrderId,JSON.stringify(result),new Date().toISOString(),executionId).run();
+              await brokerSaveSyncStatus(env, user.id, "ctrader", "connected");
+              return json({ ok:true, broker:"ctrader", environment, accountId, side, symbolId, lots, clientOrderId, brokerOrderId, executionState:"BROKER_ACCEPTED", executionEnabled:true, liveExecutionEnabled:String(env.CTRADER_LIVE_EXECUTION_ENABLED || "false").toLowerCase()==="true", orderResult:result, submittedAt:new Date().toISOString() });
+            } catch (error) {
+              const message = String(error?.message || "cTrader submission outcome is unknown.").slice(0,500);
+              await env.DB.prepare(`UPDATE ctrader_execution_orders SET status='SUBMISSION_UNKNOWN', error_message=?, updated_at=? WHERE id=?`).bind(message,new Date().toISOString(),executionId).run();
+              return json({ ok:false, broker:"ctrader", environment, accountId, clientOrderId, executionState:"SUBMISSION_UNKNOWN", error:message, instruction:"Check cTrader order history before attempting another order. Reuse this clientOrderId to retrieve the recorded outcome." }, 502);
+            }
+        }
+
         // POST /api/brokers/ctrader/sync
         if (
             path === "/api/brokers/ctrader/sync" &&
@@ -9786,7 +9862,7 @@ const method = request.method.toUpperCase();
             const sync = await ctraderReadOnlySocketSync(env, accessToken);
             for (const account of sync.accounts) await brokerSaveAccountSnapshot(env, user.id, account);
             await brokerSaveSyncStatus(env, user.id, "ctrader", "connected");
-            return json({ ok: true, broker: "ctrader", environment: "demo", executionEnabled: sync.permissionScope === "SCOPE_TRADE", permissionScope: sync.permissionScope, grantedAccountCount: sync.grantedAccountCount, demoAccountCount: sync.demoAccountCount, accounts: sync.accounts.map(({ accountId, accountType, currency, balance, equity, floatingPnl, leverage, brokerName }) => ({ accountId, accountType, currency, balance, equity, floatingPnl, leverage, brokerName })), syncedAt: brokerSyncNow() });
+            return json({ ok: true, broker: "ctrader", environment: "demo", executionEnabled: true, liveExecutionEnabled: String(env.CTRADER_LIVE_EXECUTION_ENABLED || "false").toLowerCase() === "true", permissionScope: sync.permissionScope, grantedAccountCount: sync.grantedAccountCount, demoAccountCount: sync.demoAccountCount, accounts: sync.accounts.map(({ accountId, accountType, currency, balance, equity, floatingPnl, leverage, brokerName }) => ({ accountId, accountType, currency, balance, equity, floatingPnl, leverage, brokerName })), syncedAt: brokerSyncNow() });
         }
 
         return json({
@@ -10683,6 +10759,47 @@ error: "Automation endpoint not found."
 }, 404);
 }
 
+
+async function ctraderPlaceOrder(env, accessToken, order) {
+  const host = order.environment === "live" ? "wss://live.ctraderapi.com:5036" : "wss://demo.ctraderapi.com:5036";
+  const socket = new WebSocket(host);
+  let sequence = 0;
+  const pending = new Map();
+  const opened = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Timed out connecting to cTrader execution gateway.")), 10000);
+    socket.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once:true });
+    socket.addEventListener("error", () => { clearTimeout(timer); reject(new Error("Unable to connect to cTrader execution gateway.")); }, { once:true });
+  });
+  socket.addEventListener("message", event => {
+    let message; try { message = JSON.parse(typeof event.data === "string" ? event.data : String(event.data)); } catch { return; }
+    const id = String(message?.clientMsgId || "");
+    if (id && pending.has(id)) { const w=pending.get(id); pending.delete(id); clearTimeout(w.timer); if ([2142,2132].includes(Number(message.payloadType))) w.reject(new Error(String(message.payload?.description || message.payload?.errorCode || "cTrader rejected execution request."))); else w.resolve(message); }
+    else if (Number(message?.payloadType)===2142) for (const [k,w] of pending) { pending.delete(k); clearTimeout(w.timer); w.reject(new Error(String(message.payload?.description || message.payload?.errorCode || "cTrader Open API error."))); }
+  });
+  socket.addEventListener("close", () => { for (const [k,w] of pending) { pending.delete(k); clearTimeout(w.timer); w.reject(new Error("cTrader execution connection closed.")); } });
+  const send = async (payloadType,payload,expectedType) => { await opened; const id=`tlord_${Date.now().toString(36)}_${(++sequence).toString(36)}`; return await new Promise((resolve,reject)=>{ const timer=setTimeout(()=>{pending.delete(id);reject(new Error(`cTrader execution request ${payloadType} timed out; check broker order history before retrying to avoid duplicate orders.`));},12000); pending.set(id,{resolve:m=>{if(Number(m.payloadType)!==expectedType){reject(new Error(`Unexpected cTrader response ${m.payloadType}; expected ${expectedType}.`));return;}resolve(m.payload||{});},reject,timer}); try{socket.send(JSON.stringify({clientMsgId:id,payloadType,payload}));}catch(e){clearTimeout(timer);pending.delete(id);reject(e);} }); };
+  try {
+    await opened;
+    await send(2100,{clientId:String(env.CTRADER_CLIENT_ID||"").trim(),clientSecret:String(env.CTRADER_CLIENT_SECRET)},2101);
+    const list=await send(2149,{accessToken},2150);
+    const permissionScope = normalizeCTraderPermissionScope(list.permissionScope);
+    if(permissionScope!=="SCOPE_TRADE") throw new Error(`cTrader returned ${permissionScope}. The token must have SCOPE_TRADE. Reauthorize with Trading access and approve it in cTrader ID.`);
+    const accounts=Array.isArray(list.ctidTraderAccount)?list.ctidTraderAccount:[];
+    const account=accounts.find(a=>String(a.ctidTraderAccountId)===order.accountId && Boolean(a.isLive)===(order.environment==="live"));
+    if(!account) throw new Error("Requested cTrader account is not authorized for this token or the selected environment does not match.");
+    await send(2102,{ctidTraderAccountId:order.accountId,accessToken},2103);
+    const payload = {ctidTraderAccountId:order.accountId,symbolId:order.symbolId,orderType:1,tradeSide:order.side==="BUY"?1:2,volume:order.volume,accessToken,label:order.clientOrderId};
+    if (Number.isFinite(order.stopLoss) && order.stopLoss > 0) payload.stopLoss = order.stopLoss;
+    if (Number.isFinite(order.takeProfit) && order.takeProfit > 0) payload.takeProfit = order.takeProfit;
+    const response=await send(2106,payload,2126);
+    const rawExecutionType = response.executionType;
+    const executionType = Number.isFinite(Number(rawExecutionType)) ? Number(rawExecutionType) : ({ORDER_ACCEPTED:2,ORDER_FILLED:3,ORDER_PARTIAL_FILL:11,ORDER_REJECTED:7})[String(rawExecutionType || "").toUpperCase()] || 0;
+    const brokerOrderId = String(response.order?.orderId || response.orderId || response.deal?.orderId || "");
+    const rejected = executionType === 7;
+    const acknowledged = [2,3,11].includes(executionType) && Boolean(brokerOrderId);
+    return {responsePayload:response,executionType,brokerOrderId,brokerAccepted:!rejected && acknowledged,executionState:rejected?"BROKER_REJECTED":(acknowledged?"BROKER_ACCEPTED":"SUBMISSION_UNKNOWN"),message:rejected?String(response.errorCode || response.description || "cTrader rejected the order."):(!brokerOrderId?"cTrader response did not include a broker order ID; reconcile before retrying.":undefined),clientOrderId:order.clientOrderId};
+  } finally { try{socket.close(1000,"Order request complete");}catch{} }
+}
 
 /* =========================================
 TRADELAB AI REQUEST ROUTER
