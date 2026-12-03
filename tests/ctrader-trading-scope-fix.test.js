@@ -12,7 +12,8 @@ test('cTrader OAuth requests full trading scope', () => {
 
 test('sync validates SCOPE_TRADE instead of rejecting it', () => {
   assert.match(worker, /permissionScope !== "SCOPE_TRADE"/);
-  assert.match(worker, /executionEnabled: sync\.permissionScope === "SCOPE_TRADE"/);
+  assert.match(worker, /executionEnabled: true/);
+  assert.match(worker, /normalizeCTraderPermissionScope\(accountList\.permissionScope\)/);
   assert.doesNotMatch(worker, /SCOPE_VIEW only\. Re-authorize with Accounts/);
 });
 
