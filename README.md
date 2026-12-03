@@ -1,17 +1,30 @@
-TradeLab AI — Phase 12.9 cTrader Open API Order Transport
+TradeLab AI — Phase 12.10
+cTrader Trading Scope Recovery + Sync Gate Correction
 
-Changed files only:
-- src/ctrader-openapi.js
-- src/ctrader-order-transport.js
-- tests/ctrader-order-transport.test.js
+CHANGED FILES
+- worker.js
+- src/CTraderReadOnlyPanel.jsx
+- tests/ctrader-trading-scope-fix.test.js
 
-This phase adds an isolated cTrader WebSocket order transport: application auth, account list/environment verification, strict SCOPE_TRADE check, account auth, MARKET order send and response correlation. It uses cTrader Demo/Live endpoints based on the explicit environment and returns SUBMISSION_UNKNOWN on errors/timeouts so callers must reconcile before retrying.
+FIXES
+1. OAuth authorization now requests scope=trading (cTrader's documented full account/trading permission), not scope=accounts (view-only).
+2. cTrader account-list sync now expects SCOPE_TRADE and no longer rejects trading scope with the old SCOPE_VIEW-only error.
+3. Sync response reports executionEnabled=true only when the broker confirms SCOPE_TRADE. This is a permission-status indicator, not a blanket enablement of live order routes.
+4. cTrader panel always displays an Authorize/Reauthorize with Trading Access button, including when an existing view-only OAuth session appears connected. It redirects through the existing authenticated OAuth flow.
+5. Account sync remains restricted to explicitly identified Demo account 2672150; Live accounts are excluded from this sync allowlist.
+6. Access and refresh tokens continue to be encrypted server-side in D1.
 
-IMPORTANT DEPLOYMENT SAFETY:
-- This module is not yet wired into the Worker HTTP order route or the Phase 12.8 coordinator/risk gate. Do not call it directly from UI code or claim end-to-end execution is enabled.
-- Live transport support is code-level only; actual live order execution must be connected through server-side approval, account ownership checks, durable D1 idempotency, verified risk snapshot, and broker reconciliation.
-- cTrader requires SCOPE_TRADE; a SCOPE_VIEW token cannot submit orders. Existing read-only sync route still expects SCOPE_VIEW and must be separated from trading authorization to avoid breaking account sync.
-- Keep credentials/tokens server-side. Never expose them to React or logs.
-- Order uses MARKET and broker volume units from lots conversion. Verify symbolId mapping and stop-loss/take-profit attachment with a Demo account before any Live usage. This transport does not attach protective SL/TP in its current request; pre-trade risk controls must block orders lacking valid protective stops until protection is integrated.
+DEPLOY
+- Replace worker.js at project root.
+- Replace src/CTraderReadOnlyPanel.jsx.
+- Run tests/ctrader-trading-scope-fix.test.js with Node's test runner (node --test tests/ctrader-trading-scope-fix.test.js).
+- Deploy the Worker and frontend as usual.
+- In TradeLab AI, click “Authorize / Reauthorize with Trading Access”, approve the application on cTrader's authorization screen, return to the app, then synchronize.
 
-Tests: run `node --test tests/ctrader-order-transport.test.js` in the project root.
+IMPORTANT
+An existing OAuth token cannot be upgraded in-place from SCOPE_VIEW to SCOPE_TRADE. Reauthorization with scope=trading creates a new token grant; the callback stores the newly issued encrypted access/refresh tokens. If cTrader still reports SCOPE_VIEW, inspect that the correct cTrader app/account was approved and repeat authorization.
+
+This change repairs OAuth scope selection and the sync permission gate. It does not claim that the Worker has completed end-to-end order submission, server-side durable idempotency, protective SL/TP attachment, or verified Live trading. Keep Live execution behind explicit policy/approval and broker/account checks until those Worker order routes are implemented and tested.
+
+Official cTrader docs: https://help.ctrader.com/open-api/account-authentication/
+The docs define scope=accounts as view-only and scope=trading as full trading access.
