@@ -1,30 +1,50 @@
-TradeLab AI — Phase 12.10
-cTrader Trading Scope Recovery + Sync Gate Correction
+TradeLab AI — Phase 12.11
+cTrader execution path recovery, scope normalization, and duplicate-submission protection
+
+BASELINE / REGRESSION CORRECTION
+- Uses the user's confirmed Phase 12.6 execution-capable Worker as the source for the cTrader order endpoint.
+- The Phase 12.10 replacement Worker was based on the earlier Dec 3 08:23 baseline and did not retain the Phase 12.6 POST /api/brokers/ctrader/order handler. This package restores that handler and merges the Phase 12.10 Trading-scope correction.
 
 CHANGED FILES
 - worker.js
 - src/CTraderReadOnlyPanel.jsx
+- src/ctrader-permissions.js
+- src/broker-execution-core.js
+- tests/ctrader-permissions.test.js
 - tests/ctrader-trading-scope-fix.test.js
+- wrangler.jsonc
 
-FIXES
-1. OAuth authorization now requests scope=trading (cTrader's documented full account/trading permission), not scope=accounts (view-only).
-2. cTrader account-list sync now expects SCOPE_TRADE and no longer rejects trading scope with the old SCOPE_VIEW-only error.
-3. Sync response reports executionEnabled=true only when the broker confirms SCOPE_TRADE. This is a permission-status indicator, not a blanket enablement of live order routes.
-4. cTrader panel always displays an Authorize/Reauthorize with Trading Access button, including when an existing view-only OAuth session appears connected. It redirects through the existing authenticated OAuth flow.
-5. Account sync remains restricted to explicitly identified Demo account 2672150; Live accounts are excluded from this sync allowlist.
-6. Access and refresh tokens continue to be encrypted server-side in D1.
+SCOPE ERROR FIX
+- cTrader ProtoOAClientPermissionScope is an enum: SCOPE_VIEW = 0 and SCOPE_TRADE = 1.
+- Worker now accepts either the symbolic strings or numeric JSON enum values. Numeric 1 is treated as SCOPE_TRADE; numeric 0 remains view-only and is rejected.
+- OAuth continues to request scope=trading.
+- If the API actually returns view-only scope, the user must revoke the old view-only app authorization in cTrader ID and reauthorize while granting Trading access. Code cannot upgrade an existing view-only token.
 
-DEPLOY
-- Replace worker.js at project root.
-- Replace src/CTraderReadOnlyPanel.jsx.
-- Run tests/ctrader-trading-scope-fix.test.js with Node's test runner (node --test tests/ctrader-trading-scope-fix.test.js).
-- Deploy the Worker and frontend as usual.
-- In TradeLab AI, click “Authorize / Reauthorize with Trading Access”, approve the application on cTrader's authorization screen, return to the app, then synchronize.
+EXECUTION PATH
+- Restores authenticated POST /api/brokers/ctrader/order for user-submitted Demo and Live market orders.
+- Live execution policy is set to true in wrangler.jsonc via CTRADER_LIVE_EXECUTION_ENABLED.
+- Live orders require a token with SCOPE_TRADE, a token-granted account whose broker-reported isLive flag matches the requested environment, and a separate live confirmation.
+- Mandatory stop-loss; optional take-profit; maximum 1.00 lot per request.
+- Client order ID is written to D1 before broker submission. Duplicate IDs are not submitted again. SUBMISSION_UNKNOWN is persisted and must be reconciled against cTrader order history.
+- Added GET /api/brokers/ctrader/order?clientOrderId=... to retrieve the persisted order result.
+- Order label carries the client order ID to help locate it in cTrader history.
+- D1 table ctrader_execution_orders is created on first order request; no separate D1 migration is required.
 
-IMPORTANT
-An existing OAuth token cannot be upgraded in-place from SCOPE_VIEW to SCOPE_TRADE. Reauthorization with scope=trading creates a new token grant; the callback stores the newly issued encrypted access/refresh tokens. If cTrader still reports SCOPE_VIEW, inspect that the correct cTrader app/account was approved and repeat authorization.
+IMPORTANT LIVE-RISK LIMITATION
+- Live order transport is enabled by the server flag and explicit account/user confirmation. This phase does NOT yet connect the Phase 12.7 risk guard to verified cTrader equity, daily deals, and open-position risk in the Worker route. Mandatory stop-loss and the 1.00-lot cap are not a substitute for the Phase 12.7 limits. Do not submit real-money orders until the server-side risk guard integration and account-specific Demo tests are completed.
+- No real Demo or Live order was sent during validation.
 
-This change repairs OAuth scope selection and the sync permission gate. It does not claim that the Worker has completed end-to-end order submission, server-side durable idempotency, protective SL/TP attachment, or verified Live trading. Keep Live execution behind explicit policy/approval and broker/account checks until those Worker order routes are implemented and tested.
+DEPLOYMENT
+1. Replace the listed files at their matching paths. Do not replace the entire project.
+2. Deploy the Worker and frontend as usual.
+3. Confirm CTRADER_LIVE_EXECUTION_ENABLED=true is present in the deployed Worker configuration.
+4. In TradeLab AI, click Authorize / Reauthorize with Trading Access. If the scope still reports SCOPE_VIEW, revoke the existing view-only authorization in cTrader ID and authorize again with Trading enabled.
+5. Synchronize and test the approved Demo account 2672150 first. For any other account, use the exact cTrader account ID and correct Demo/Live environment; symbol IDs are broker-specific.
+6. For uncertain order outcomes, use Check Saved Order Status or inspect cTrader order history. Do not generate a new client order ID and retry until reconciled.
 
-Official cTrader docs: https://help.ctrader.com/open-api/account-authentication/
-The docs define scope=accounts as view-only and scope=trading as full trading access.
+VALIDATION
+- Worker JavaScript syntax check: passed.
+- Full Node test suite: 171/171 passed.
+- Wrangler JSONC parse: passed.
+- Vite production build was not run because node_modules are not present in the supplied baseline.
+- No live/demo broker execution was attempted.
