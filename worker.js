@@ -9780,6 +9780,27 @@ const method = request.method.toUpperCase();
         if (path === "/api/brokers/ctrader/order" && method === "GET") {
             const clientOrderId = String(url.searchParams.get("clientOrderId") || "").trim();
             if (!/^[A-Za-z0-9_-]{12,64}$/.test(clientOrderId)) return json({ ok:false, error:"A valid clientOrderId is required." }, 400);
+            // Ensure the idempotency table exists in the exact D1 database bound to this Worker.
+            // The POST route's later CREATE TABLE statement is behind a fail-closed return,
+            // so it can never initialize the table. The GET status route must be self-healing.
+            if (!env.DB) return json({ ok:false, error:"The Worker D1 binding DB is unavailable." }, 503);
+            await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ctrader_execution_orders (
+              id TEXT PRIMARY KEY,
+              user_id TEXT NOT NULL,
+              client_order_id TEXT NOT NULL,
+              account_id TEXT NOT NULL,
+              environment TEXT NOT NULL,
+              side TEXT NOT NULL,
+              symbol_id TEXT,
+              lots REAL,
+              status TEXT NOT NULL,
+              broker_order_id TEXT,
+              result_json TEXT,
+              error_message TEXT,
+              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              UNIQUE(user_id, client_order_id)
+            )`).run();
             const record = await env.DB.prepare(`SELECT client_order_id, account_id, environment, side, symbol_id, lots, status, broker_order_id, result_json, error_message, created_at, updated_at FROM ctrader_execution_orders WHERE user_id = ? AND client_order_id = ? LIMIT 1`).bind(user.id, clientOrderId).first();
             if (!record) return json({ ok:false, error:"No order record was found for this clientOrderId." }, 404);
             return json({ ok:true, order:{ ...record, result:record.result_json ? JSON.parse(record.result_json) : null } });
