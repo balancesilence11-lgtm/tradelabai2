@@ -105,14 +105,14 @@ export default function CTraderReadOnlyPanel() {
       <p style={{ color: "#64748b", fontSize: 12, margin: "12px 0" }}>{status.message}</p>
       {status.lastSyncAt && <p style={{ color: "#64748b", fontSize: 12, margin: "0 0 12px" }}>Last successful synchronization: {new Date(status.lastSyncAt).toLocaleString()}</p>}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        {!status.connected && <button style={{ ...button, background: "#0f766e", color: "white" }} onClick={() => { window.location.href = "/api/ctrader/connect"; }}>Authorize cTrader Demo</button>}
+        <button style={{ ...button, background: "#0f766e", color: "white" }} onClick={() => { window.location.href = "/api/ctrader/connect"; }}>Reauthorize cTrader (refresh OAuth)</button>
         <button style={{ ...button, background: "#1e293b", color: "white", opacity: !status.connected || busy ? 0.55 : 1 }} onClick={synchronize} disabled={!status.connected || busy}>{busy ? "Synchronizing…" : "Synchronize approved Demo account"}</button>
         <button style={{ ...button, background: "#e2e8f0", color: "#1e293b" }} onClick={load} disabled={busy}>Refresh Status</button>
       </div>
       {notice && <p role="status" style={{ color: "#166534", fontSize: 13, marginBottom: 0 }}>{notice}</p>}
       {error && <p role="alert" style={{ color: "#b91c1c", fontSize: 13, marginBottom: 0 }}>{error}</p>}
       <p style={{ color: "#64748b", fontSize: 11, lineHeight: 1.6, marginBottom: 0, marginTop: 14 }}>
-        Strict account allowlist: Demo {APPROVED_DEMO_ACCOUNT} only. Live accounts are rejected. OAuth uses the Accounts/view permission. Access and refresh tokens remain encrypted server-side. No order placement, modification, cancellation or position closing is implemented in this integration.
+        If synchronization reports an invalid token, the Worker first attempts one secure refresh-token renewal and retry. If that fails, use Reauthorize cTrader to restart OAuth. Strict account allowlist: Demo {APPROVED_DEMO_ACCOUNT} only. Live accounts are rejected. OAuth uses the Accounts/view permission. Access and refresh tokens remain encrypted server-side. No order placement, modification, cancellation or position closing is implemented in this integration.
       </p>
     </section>
   );
