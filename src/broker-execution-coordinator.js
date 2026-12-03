@@ -39,15 +39,11 @@ export class BrokerExecutionCoordinator {
     const clientOrderId = String(input.clientOrderId || '').trim();
     if (!clientOrderId) throw fail('CLIENT_ORDER_ID_INVALID', 'A client order ID is required.');
 
-    if (environment === 'live') {
-      // Live execution remains categorically disabled in the shared core.
-      if (context.liveApproval !== true || this.policy.liveEnabled !== true) {
-        throw fail('LIVE_APPROVAL_REQUIRED', 'Explicit live approval and live policy authorization are required.', 403);
-      }
-      throw fail('LIVE_EXECUTION_DISABLED', 'Live execution remains disabled pending production authorization.', 403);
+    if (!['demo', 'live'].includes(environment)) throw fail('ENVIRONMENT_INVALID', 'Environment must be demo or live.');
+    if (environment === 'demo' && this.policy.demoEnabled !== true) throw fail('DEMO_EXECUTION_DISABLED', 'Demo execution is disabled by policy.', 403);
+    if (environment === 'live' && (context.liveApproval !== true || this.policy.liveEnabled !== true)) {
+      throw fail('LIVE_APPROVAL_REQUIRED', 'Live execution requires explicit per-request approval and server-side live policy authorization.', 403);
     }
-    if (environment !== 'demo') throw fail('ENVIRONMENT_INVALID', 'Environment must be demo or live.');
-    if (this.policy.demoEnabled !== true) throw fail('DEMO_EXECUTION_DISABLED', 'Demo execution is disabled by policy.', 403);
 
     const adapter = this.adapters[broker];
     if (!adapter || typeof adapter.verifyAccount !== 'function' || typeof adapter.submitOrder !== 'function') {
@@ -59,7 +55,7 @@ export class BrokerExecutionCoordinator {
     if (existing) return normalizeResult(existing, true);
     if (this.inFlight.has(key)) return normalizeResult(await this.inFlight.get(key), true);
 
-    const task = this.#submitNew({ input, context, adapter, broker, key });
+    const task = this.#submitNew({ input, context, adapter, broker, key, environment });
     this.inFlight.set(key, task);
     try {
       return await task;
@@ -68,21 +64,21 @@ export class BrokerExecutionCoordinator {
     }
   }
 
-  async #submitNew({ input, context, adapter, broker, key }) {
+  async #submitNew({ input, context, adapter, broker, key, environment }) {
     const account = await adapter.verifyAccount({
       userId: context.userId,
       accountId: context.accountId || input.accountId,
-      environment: 'demo'
+      environment
     });
     const expectedAccountId = context.accountId || input.accountId;
-    if (!account || account.authorized !== true || String(account.environment).toLowerCase() !== 'demo' ||
+    if (!account || account.authorized !== true || String(account.environment).toLowerCase() !== environment ||
         (expectedAccountId && String(account.accountId) !== String(expectedAccountId))) {
       throw fail('BROKER_ACCOUNT_NOT_AUTHORIZED', 'Broker account is not authorized for this user and demo environment.', 403);
     }
 
     // validationOnly bypasses the core's global submission gate for validation
     // only. Actual submission still requires the explicit demo policy above.
-    const order = validateBrokerOrder({ ...input, environment: 'demo' }, { validationOnly: true });
+    const order = validateBrokerOrder({ ...input, environment }, { validationOnly: true });
     // Account/risk data must come from a verified broker adapter or trusted server snapshot,
     // never from a browser-supplied account-equity field alone. Fail closed if unavailable.
     const risk = assertBrokerPreTradeRisk({
@@ -92,13 +88,13 @@ export class BrokerExecutionCoordinator {
     });
     const pending = {
       ok: false, submitted: false, executionState: 'SUBMISSION_PENDING',
-      broker, environment: 'demo', clientOrderId: order.clientOrderId,
+      broker, environment, clientOrderId: order.clientOrderId,
       accountId: String(account.accountId), requestedAt: order.requestedAt, riskCheck: { allowed: risk.allowed, riskPct: risk.riskPct, projectedOpenRiskPct: risk.projectedOpenRiskPct }
     };
     await this.idempotencyStore.set(key, pending);
 
     try {
-      const acknowledgement = await adapter.submitOrder(order, { userId: context.userId, account });
+      const acknowledgement = await adapter.submitOrder(order, { userId: context.userId, account, liveApproval: context.liveApproval === true });
       if (!acknowledgement || acknowledgement.accepted !== true || !acknowledgement.brokerOrderId) {
         const rejected = {
           ...pending, ok: false, submitted: true, executionState: 'BROKER_REJECTED',
