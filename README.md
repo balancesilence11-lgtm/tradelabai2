@@ -1,30 +1,23 @@
-TradeLab AI — Phase 12.6 cTrader Trading OAuth + Order Execution
-Baseline: tradelabai2-main(20261203-082323).zip supplied by user.
-Changed replacement files only:
-- worker.js
-- src/CTraderReadOnlyPanel.jsx
+TradeLab AI Phase 12.7 — Unified Broker Pre-Trade Risk Gate
 
-Changes:
-- OAuth authorization now requests cTrader scope=trading.
-- cTrader account-list validation requires SCOPE_TRADE (rejects view-only tokens).
-- Added always-visible Authorize/Reauthorize cTrader (Trading) action.
-- Existing encrypted server-side access/refresh token storage retained.
-- Existing token refresh retained and added a forced-refresh retry for order submission when broker response clearly indicates invalid/expired token.
-- Added authenticated POST /api/brokers/ctrader/order for manual market BUY/SELL submissions.
-- Order endpoint validates user session, OAuth SCOPE_TRADE, account membership in token's granted accounts, and live/demo account environment.
-- Manual order ticket includes explicit browser confirmation, including a separate live-money warning.
-- Per-request volume hard cap: 1.00 lot. No unattended auto-trading or strategy-triggered order placement is enabled in this release.
-- Existing Demo 2672150 sync remains scoped to the known approved demo account; order execution supports token-authorized demo or live accounts by account ID and environment.
+Changed files only:
+- src/broker-risk-guard.js (new server-side risk policy)
+- src/broker-execution-coordinator.js (risk gate runs after broker account authorization and before order submission)
+- src/broker-execution-core.js (validates and carries estimated order notional)
+- tests/broker-risk-guard.test.js (new guard tests)
+- tests/broker-execution-coordinator.test.js (updated coordinator fixtures for risk inputs)
 
-Deployment:
-Replace worker.js and src/CTraderReadOnlyPanel.jsx at the matching project paths. No D1 migration required.
-After deploy, click Authorize/Reauthorize cTrader (Trading) and grant Trading permission. Then test sync on Demo 2672150 first.
-For an order, use the correct cTrader account ID, environment, symbol ID, side and lot size. Symbol IDs vary by broker/environment; retrieve the exact symbol ID from cTrader Open API symbols list before submitting.
-A timeout after submitting an order can leave broker acceptance uncertain. Check cTrader order history before retrying to prevent duplicate orders.
+Controls:
+- Requires verified account equity, mandatory stop-loss, estimated loss at stop, estimated notional, daily loss, open-risk and peak/current equity snapshots.
+- Default limits: 1.5% risk per trade, 3% daily loss, 10% max drawdown, 3% aggregate open risk, USD 1,000 order notional cap.
+- Missing risk inputs block order submission (fail-closed).
+- Live execution remains disabled by existing core policy. This phase does not enable broker execution.
 
-Validation performed:
-- worker.js Node syntax check passed.
-- Existing cTrader Open API tests: 3/3 passed.
-- Entire project Node test suite: 150/150 passed.
-- Vite production build not run: Vite dependencies are not installed in this environment.
-- No live/demo broker order was submitted during validation.
+Deployment/integration note:
+The coordinator's context.riskSnapshot or adapter-provided account.riskSnapshot must be populated from trusted server-side/broker data, not accepted directly from browser request values. This package adds the shared pre-submit enforcement component and coordinator hook; the current Worker cTrader sync route remains account-sync only and does not call this coordinator. Do not claim broker orders are risk-gated in a live production route until a real execution route uses this coordinator and risk snapshot sourcing is verified.
+
+Checks run:
+- Node syntax check passed for broker-risk-guard.js and broker-execution-coordinator.js.
+- Focused risk/coordinator tests: 11/11 passed.
+- Entire Node test suite: 155/155 passed.
+- Vite production build was not run: dependency executable missing (vite not installed in working environment).
