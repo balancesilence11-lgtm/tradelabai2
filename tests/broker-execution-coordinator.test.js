@@ -4,9 +4,9 @@ import { BrokerExecutionCoordinator, MemoryExecutionIdempotencyStore } from '../
 
 const baseOrder = {
   broker: 'mt5', environment: 'demo', symbol: 'US30', side: 'BUY',
-  orderType: 'MARKET', quantity: 0.1, clientOrderId: 'tl_order_20261201_001'
+  orderType: 'MARKET', quantity: 0.1, stopLoss: 90, estimatedRiskUsd: 100, estimatedNotionalUsd: 100, clientOrderId: 'tl_order_20261201_001'
 };
-const account = { authorized: true, environment: 'demo', accountId: '12345678' };
+const account = { authorized: true, environment: 'demo', accountId: '12345678', equity: 10000, balance: 10000, riskSnapshot: { dailyLossUsd: 0, openRiskUsd: 0, peakEquity: 10000, currentEquity: 10000 } };
 
 function makeCoordinator({ submitOrder = async () => ({ accepted: true, brokerOrderId: 'MT5-1001' }), policy = { demoEnabled: true } } = {}) {
   return new BrokerExecutionCoordinator({
