@@ -83,11 +83,13 @@ export function validateBrokerOrder(input, options = {}) {
   const accountEquity = input.accountEquity == null ? null : Number(input.accountEquity);
   const riskPercent = input.riskPercent == null ? null : Number(input.riskPercent);
   const estimatedRiskUsd = input.estimatedRiskUsd == null ? null : Number(input.estimatedRiskUsd);
+  const estimatedNotionalUsd = input.estimatedNotionalUsd == null ? null : Number(input.estimatedNotionalUsd);
   if (accountEquity !== null && !finitePositive(accountEquity)) throw new BrokerExecutionError('EQUITY_INVALID', 'Account equity must be a positive number.');
   if (riskPercent !== null && (!Number.isFinite(riskPercent) || riskPercent <= 0 || riskPercent > BROKER_EXECUTION_CONFIG.maxRiskPercent)) {
     throw new BrokerExecutionError('RISK_LIMIT_EXCEEDED', `Risk percentage must be greater than zero and no more than ${BROKER_EXECUTION_CONFIG.maxRiskPercent}%.`);
   }
   if (estimatedRiskUsd !== null && !finitePositive(estimatedRiskUsd)) throw new BrokerExecutionError('ESTIMATED_RISK_INVALID', 'Estimated monetary risk must be positive.');
+  if (estimatedNotionalUsd !== null && !finitePositive(estimatedNotionalUsd)) throw new BrokerExecutionError('ESTIMATED_NOTIONAL_INVALID', 'Estimated order notional must be positive.');
   if (accountEquity !== null && estimatedRiskUsd !== null && estimatedRiskUsd > accountEquity * BROKER_EXECUTION_CONFIG.maxRiskPercent / 100) {
     throw new BrokerExecutionError('RISK_LIMIT_EXCEEDED', 'Estimated loss exceeds the configured account-equity risk limit.');
   }
@@ -101,7 +103,7 @@ export function validateBrokerOrder(input, options = {}) {
 
   return Object.freeze({
     broker, environment, symbol, side, orderType, quantity, price, stopLoss, takeProfit,
-    accountEquity, riskPercent, estimatedRiskUsd, clientOrderId,
+    accountEquity, riskPercent, estimatedRiskUsd, estimatedNotionalUsd, clientOrderId,
     requestedAt: new Date().toISOString(), executionState: 'VALIDATED_NOT_SUBMITTED', submissionAllowed: false
   });
 }
