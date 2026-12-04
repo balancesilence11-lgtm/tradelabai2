@@ -705,6 +705,20 @@ function IndicatorSuite({candles,symbol}){
   const [enabled,setEnabled]=useState({emaFast:true,emaSlow:true,emaLong:false,sma20:true,sma50:true,sma200:false,rsi:true,macd:true,bb:true,atr:true,adx:true,stoch:true,bbPosition:true});
   const [periods,setPeriods]=useState({emaFast:9,emaSlow:21,emaLong:200,rsi:14,bb:20,atr:14,adx:14});
   const [showSettings,setShowSettings]=useState(false);
+  const candleAudit=useMemo(()=>{
+    const rows=Array.isArray(candles)?candles:[];
+    let invalidOHLC=0, duplicateTimes=0, outOfOrder=0;
+    const seen=new Set(); let previous=-Infinity;
+    for(const c of rows){
+      const o=Number(c?.open),h=Number(c?.high),l=Number(c?.low),cl=Number(c?.close);
+      if(![o,h,l,cl].every(Number.isFinite)||h<Math.max(o,cl,l)||l>Math.min(o,cl,h)) invalidOHLC++;
+      const raw=c?.time??c?.datetime??c?.timestamp;
+      const t=typeof raw==='number'?(raw<1e12?raw*1000:raw):Date.parse(raw);
+      if(Number.isFinite(t)){if(seen.has(t))duplicateTimes++;seen.add(t);if(t<previous)outOfOrder++;previous=t;}
+    }
+    const clean=rows.length>0&&invalidOHLC===0&&duplicateTimes===0&&outOfOrder===0;
+    return {clean,invalidOHLC,duplicateTimes,outOfOrder,count:rows.length};
+  },[candles]);
   const data=useMemo(()=>buildIndicators(candles,periods),[candles,periods]);
   const last=arr=>{for(let i=arr.length-1;i>=0;i--)if(arr[i]!=null)return arr[i];return null;};
   const close=Number(candles.at(-1)?.close), ef=last(data.emaFast),es=last(data.emaSlow),el=last(data.emaLong),s20=last(data.sma20),s50=last(data.sma50),s200=last(data.sma200),r=last(data.rsi),m=last(data.macd.line),ms=last(data.macd.signal),a=last(data.adx),atr=last(data.atr),sk=last(data.stoch.k),sd=last(data.stoch.d),bb=last(data.bb);
@@ -712,7 +726,7 @@ function IndicatorSuite({candles,symbol}){
   const fmt=(v,d=5,required=0)=>v==null||!Number.isFinite(v)?`Insufficient data (need ${required || 'more'} candles; received ${candles.length})`:v.toFixed(d);
   const toggle=(key,label,desc,value)=> <div className="signal" key={key}><span><label style={{display:'flex',gap:8,alignItems:'center'}}><input type="checkbox" checked={!!enabled[key]} onChange={e=>setEnabled(p=>({...p,[key]:e.target.checked}))}/><span>{label}</span></label><small className="muted" style={{display:'block',marginLeft:23}}>{desc}</small></span><strong>{enabled[key] ? value : 'Hidden'}</strong></div>;
   return <div className="card" style={{marginTop:18}}>
-    <div className="card-heading"><div><h3>Technical Indicators</h3><div className="muted">Calculated from {candles.length} fetched {symbol} candles · latest candle values</div></div><button className="period-btn" onClick={()=>setShowSettings(v=>!v)}>{showSettings?'Hide settings':'Indicator settings'}</button></div>
+    <div className="card-heading"><div><h3>Technical Indicators</h3><div className="muted">Calculated from {candles.length} fetched {symbol} candles · latest candle values</div><div className="muted" style={{marginTop:5,color:candleAudit.clean?"#21d6a0":"#fbbf24"}}>CANDLE DATA CHECK: {candleAudit.clean?"PASS":"REVIEW"} · {candleAudit.invalidOHLC} invalid OHLC · {candleAudit.duplicateTimes} duplicate timestamps · {candleAudit.outOfOrder} out-of-order rows</div></div><button className="period-btn" onClick={()=>setShowSettings(v=>!v)}>{showSettings?'Hide settings':'Indicator settings'}</button></div>
     <div style={{display:'flex',gap:12,alignItems:'center',flexWrap:'wrap',marginBottom:12}}><span className="tag" style={{background:bias==='BULLISH'?'#153c36':bias==='BEARISH'?'#492532':'#3b3016',color:bias==='BULLISH'?'#21d6a0':bias==='BEARISH'?'#fb7185':'#fbbf24'}}>TECHNICAL BIAS: {bias}</span><span className="muted">Directional score: {score>0?'+':''}{score} / 4 · Not a trade instruction</span></div>
     {showSettings&&<div className="order-grid" style={{marginBottom:14}}>{[['emaFast','EMA fast'],['emaSlow','EMA slow'],['emaLong','EMA long'],['rsi','RSI period'],['bb','Bollinger period'],['atr','ATR period'],['adx','ADX period']].map(([key,label])=><div className="field" key={key}><label>{label}</label><input type="number" min="2" max="250" value={periods[key]} onChange={e=>setPeriods(p=>({...p,[key]:Math.max(2,Math.min(250,Number(e.target.value)||2))}))}/></div>)}</div>}
     <div className="dashboard-grid" style={{marginBottom:0}}><div>
