@@ -1,0 +1,12 @@
+Delete these cTrader-only files from the repository:
+src/CTraderReadOnlyPanel.jsx
+src/ctrader-openapi.js
+src/ctrader-order-transport.js
+src/ctrader-permissions.js
+tests/ctrader-openapi.test.js
+tests/ctrader-order-transport.test.js
+tests/ctrader-permissions.test.js
+tests/ctrader-trading-scope-fix.test.js
+tests/ctrader-worker-execution-route.test.js
+
+No D1 tables or rows are deleted. Existing cTrader records are left untouched for data preservation.
