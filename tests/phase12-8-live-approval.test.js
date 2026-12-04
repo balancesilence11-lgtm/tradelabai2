@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { BrokerExecutionCoordinator, MemoryExecutionIdempotencyStore } from '../src/broker-execution-coordinator.js';
 
 const order = {
-  broker: 'ctrader', environment: 'live', accountId: '987654', symbol: 'EURUSD', side: 'BUY',
+  broker: 'mt5', environment: 'live', accountId: '987654', symbol: 'EURUSD', side: 'BUY',
   orderType: 'MARKET', quantity: 0.01, stopLoss: 1.08, takeProfit: 1.12,
   estimatedRiskUsd: 10, estimatedNotionalUsd: 900, clientOrderId: 'liveTestOrder_123'
 };
@@ -15,7 +15,7 @@ function coordinator(submitOrder = async () => ({ accepted: true, brokerOrderId:
   return new BrokerExecutionCoordinator({
     idempotencyStore: new MemoryExecutionIdempotencyStore(),
     policy: { demoEnabled: true, liveEnabled: true },
-    adapters: { ctrader: { verifyAccount: async () => account, submitOrder } }
+    adapters: { mt5: { verifyAccount: async () => account, submitOrder } }
   });
 }
 test('live order is blocked without explicit per-request approval', async () => {
@@ -30,7 +30,7 @@ test('live order passes server policy only with explicit approval and adapter ac
 });
 test('live order fails closed when verified account environment mismatches', async () => {
   const bad = coordinator();
-  bad.adapters.ctrader.verifyAccount = async () => ({ ...account, environment: 'demo' });
+  bad.adapters.mt5.verifyAccount = async () => ({ ...account, environment: 'demo' });
   await assert.rejects(bad.submit(order, { userId: 'u1', accountId: '987654', liveApproval: true }), { code: 'BROKER_ACCOUNT_NOT_AUTHORIZED' });
 });
 test('live submission reports unknown transport result instead of blind retry', async () => {
