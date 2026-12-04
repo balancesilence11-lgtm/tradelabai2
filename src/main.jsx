@@ -5726,9 +5726,9 @@ function App() {
           const price = Number(message.data.price);
           if (!symbols.includes(symbol) || !Number.isFinite(price) || price <= 0) return;
           const now = new Date();
-          setAllSymbolReliability(previous => ({...previous,[symbol]:{...(previous[symbol]||{}),provider,price,lastUpdate:now,priceUpdates:(previous[symbol]?.priceUpdates||0)+1,providerMessages:(previous[symbol]?.providerMessages||0)+1,status:'LIVE'}}));
+          setAllSymbolReliability(previous => ({...previous,[symbol]:{...(previous[symbol]||{}),provider,price,lastUpdate:now,priceUpdates:(previous[symbol]?.priceUpdates||0)+1,providerMessages:previous[symbol]?.providerMessages||0,status:'LIVE'}}));
           setMarkets(previous => previous.map(m => m.symbol === symbol ? {...m,price:String(price),live:true} : m));
-        } else if (['market_message','provider_message','market_error','stream_heartbeat','connected','stream_status'].includes(message.type)) {
+        } else if (message.type === 'market_update' || ['market_message','provider_message','market_error','stream_heartbeat','connected','stream_status'].includes(message.type)) {
           setAllSymbolReliability(previous => {
             const next = {...previous};
             symbols.forEach(symbol => { const row=next[symbol]||{}; next[symbol]={...row,provider:message.provider||row.provider||'—',providerMessages:(row.providerMessages||0)+1,status:message.type==='market_error'?'ERROR':row.lastUpdate?'LIVE':'CONNECTED'}; });
