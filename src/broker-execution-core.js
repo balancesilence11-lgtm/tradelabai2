@@ -1,7 +1,7 @@
 /**
  * TradeLab AI shared broker execution core.
  * Validation and risk controls only: broker order submission is deliberately
- * unavailable until the MT5 terminal bridge and cTrader Open API transport
+ * unavailable until the MT5 terminal bridge is integrated.
  * have passed account-specific integration tests and explicit live approval.
  */
 export const BROKER_EXECUTION_CONFIG = Object.freeze({
@@ -11,7 +11,7 @@ export const BROKER_EXECUTION_CONFIG = Object.freeze({
   maxQuantity: 100,
   maxRiskPercent: 1.5,
   maxOpenOrdersPerRequest: 1,
-  supportedBrokers: Object.freeze(['mt5', 'ctrader']),
+  supportedBrokers: Object.freeze(['mt5']),
   supportedOrderTypes: Object.freeze(['MARKET', 'LIMIT', 'STOP']),
   supportedSides: Object.freeze(['BUY', 'SELL'])
 });
@@ -32,7 +32,7 @@ export function normalizeBrokerSymbol(broker, symbol, brokerSymbol) {
   const provider = safeText(broker, 20).toLowerCase();
   const requested = safeText(brokerSymbol || symbol, 40).toUpperCase();
   if (!BROKER_EXECUTION_CONFIG.supportedBrokers.includes(provider)) {
-    throw new BrokerExecutionError('BROKER_UNSUPPORTED', 'Only MT5 and cTrader are supported.');
+    throw new BrokerExecutionError('BROKER_UNSUPPORTED', 'Only MT5 is supported.');
   }
   if (!/^[A-Z0-9._-]{2,40}$/.test(requested)) {
     throw new BrokerExecutionError('SYMBOL_INVALID', 'A valid broker symbol is required.');
@@ -55,7 +55,7 @@ function validateProtection(side, entry, stopLoss, takeProfit) {
 export function validateBrokerOrder(input, options = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new BrokerExecutionError('ORDER_INVALID', 'Order payload must be an object.');
   const broker = safeText(input.broker, 20).toLowerCase();
-  if (!BROKER_EXECUTION_CONFIG.supportedBrokers.includes(broker)) throw new BrokerExecutionError('BROKER_UNSUPPORTED', 'Only MT5 and cTrader are supported.');
+  if (!BROKER_EXECUTION_CONFIG.supportedBrokers.includes(broker)) throw new BrokerExecutionError('BROKER_UNSUPPORTED', 'Only MT5 is supported.');
   const environment = safeText(input.environment || 'demo', 12).toLowerCase();
   if (!['demo', 'live'].includes(environment)) throw new BrokerExecutionError('ENVIRONMENT_INVALID', 'Environment must be demo or live.');
   const symbol = normalizeBrokerSymbol(broker, input.symbol, input.brokerSymbol);
@@ -116,10 +116,9 @@ export function getBrokerExecutionStatus() {
     ok: true,
     brokers: {
       mt5: { available: true, marketData: 'EXISTING_READ_ONLY_BRIDGE', terminalExecutionBridge: 'NOT_INTEGRATED', demoExecution: 'DISABLED', liveExecution: 'DISABLED', preferredSymbol: 'US30' },
-      ctrader: { available: true, authorization: 'EXISTING_OAUTH_FLOW', openApiTransport: 'NOT_INTEGRATED', accountSync: 'NOT_IMPLEMENTED', demoExecution: 'DISABLED', liveExecution: 'DISABLED' }
-    },
+      },
     executionGate: 'CLOSED', orderSubmissionEnabled: false, liveExecutionEnabled: false,
     productionReady: false,
-    blockers: ['MT5 authenticated command/acknowledgement bridge is not integrated.', 'cTrader authenticated Open API transport and account reconciliation are not integrated.', 'Broker-specific live/demo integration tests and explicit account authorization are pending.']
+    blockers: ['MT5 authenticated command/acknowledgement bridge is not integrated.', 'MT5 broker-specific live/demo integration tests and explicit account authorization are pending.']
   });
 }
