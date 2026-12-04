@@ -29,8 +29,7 @@
   ],
 
   "vars": {
-    "ADMIN_EMAIL": "balancesilence11@gmail.com",
-    "CTRADER_LIVE_EXECUTION_ENABLED": "false"
+    "ADMIN_EMAIL": "balancesilence11@gmail.com"
   },
 
   "observability": {
