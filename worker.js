@@ -3656,9 +3656,15 @@ async function ctraderReadOnlySocketSync(env, accessToken) {
     // Strict Demo synchronization allowlist: only account 2672150 is eligible.
     // Demo account 49588718 and every other account are explicitly rejected.
     const APPROVED_DEMO_ACCOUNT_ID = "2672150";
-    const rejectedDemo = rawAccounts.find(account => String(account?.ctidTraderAccountId || "") === "49588718");
-    if (rejectedDemo) throw new Error("cTrader Demo account 49588718 is explicitly rejected and cannot be synchronized or used for execution.");
-    const approvedAccount = rawAccounts.find(account => account && String(account.ctidTraderAccountId || "") === APPROVED_DEMO_ACCOUNT_ID);
+    // Exclude the prohibited Demo account from the candidate set instead of
+    // aborting the entire sync when cTrader returns multiple linked accounts.
+    // Account 49588718 is never authorized for snapshot sync or order execution.
+    const eligibleAccounts = rawAccounts.filter(account =>
+      account && String(account.ctidTraderAccountId || "") !== "49588718"
+    );
+    const approvedAccount = eligibleAccounts.find(account =>
+      String(account.ctidTraderAccountId || "") === APPROVED_DEMO_ACCOUNT_ID
+    );
     if (!approvedAccount) {
       const returned = rawAccounts.map(account => {
         const id = String(account?.ctidTraderAccountId || "unknown");
