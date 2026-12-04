@@ -3944,6 +3944,30 @@ function PortfolioRiskPage() {
 
 
 const TIMEFRAME_MS = { '1min':60000, '5min':300000, '15min':900000, '30min':1800000, '1h':3600000, '4h':14400000 };
+
+// Normalize provider timestamps (ISO, epoch seconds, or epoch milliseconds) and
+// reject impossible/far-stale ticks before they can refresh price age or candles.
+function normalizeMarketTickTimestamp(value, receivedAt = Date.now()) {
+  let parsed = null;
+  if (typeof value === 'number' || (typeof value === 'string' && /^\d+(\.\d+)?$/.test(value.trim()))) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric) && numeric > 0) parsed = numeric < 1e12 ? numeric * 1000 : numeric;
+  } else if (value != null && String(value).trim()) {
+    const dateValue = Date.parse(value);
+    if (Number.isFinite(dateValue)) parsed = dateValue;
+  }
+  if (!Number.isFinite(parsed)) parsed = receivedAt;
+  if (parsed > receivedAt + 30000 || receivedAt - parsed > 10 * 60 * 1000) return null;
+  return parsed;
+}
+
+function isMarketTickInOrder(previousTick, incomingTimestamp, incomingPrice) {
+  if (!previousTick || !Number.isFinite(previousTick.timestamp)) return Number.isFinite(incomingTimestamp);
+  if (!Number.isFinite(incomingTimestamp) || incomingTimestamp < previousTick.timestamp) return false;
+  // Some feeds timestamp quotes to whole seconds; allow a changed quote within
+  // that same second, but suppress exact repeated timestamp+price envelopes.
+  return incomingTimestamp > previousTick.timestamp || incomingPrice !== previousTick.price;
+}
 function applyLiveTickToCandles(candles, price, receivedAt, timeframe) {
   if (!Array.isArray(candles) || candles.length === 0 || !Number.isFinite(price) || price <= 0) return candles;
   const interval = TIMEFRAME_MS[timeframe] || 300000;
@@ -5670,6 +5694,7 @@ function App() {
   const [period, setPeriod] = useState('5min');
   const [candles, setCandles] = useState([]);
   const latestLiveTickRef = useRef(null);
+  const selectedLastAcceptedTickMsRef = useRef(null);
   const [candleLoading, setCandleLoading] = useState(false);
   const [candleError, setCandleError] = useState('');
   const [marketDataHealth, setMarketDataHealth] = useState({status:'WAITING', message:'Waiting for market-data response.', checkedAt:null, source:'/api/market + /api/candles', quoteAgeMs:null, candleAgeMs:null, gaps:0, invalid:0, duplicates:0});
@@ -5698,6 +5723,7 @@ function App() {
     let disposed = false;
     const sockets = [];
     const reconnectTimers = [];
+    const lastAcceptedTickMs = new Map();
     const reconnectDelays = [1000, 1000];
     const streamSymbols = supportedSymbols.filter(symbol => symbol !== 'US30');
     const batches = [];
@@ -5725,7 +5751,11 @@ function App() {
           const symbol = String(message.data.symbol || '').replaceAll('/','').toUpperCase();
           const price = Number(message.data.price);
           if (!symbols.includes(symbol) || !Number.isFinite(price) || price <= 0) return;
-          const now = new Date();
+          const receivedMs = Date.now();
+          const tickMs = normalizeMarketTickTimestamp(message.data.timestamp, receivedMs);
+          if (tickMs == null || !isMarketTickInOrder(lastAcceptedTickMs.get(symbol), tickMs, price)) return;
+          lastAcceptedTickMs.set(symbol, {timestamp:tickMs,price});
+          const now = new Date(receivedMs);
           setAllSymbolReliability(previous => ({...previous,[symbol]:{...(previous[symbol]||{}),provider,price,lastUpdate:now,priceUpdates:(previous[symbol]?.priceUpdates||0)+1,providerMessages:previous[symbol]?.providerMessages||0,status:'LIVE'}}));
           setMarkets(previous => previous.map(m => m.symbol === symbol ? {...m,price:String(price),live:true} : m));
         } else if (message.type === 'market_update' || ['market_message','provider_message','market_error','stream_heartbeat','connected','stream_status'].includes(message.type)) {
@@ -5775,6 +5805,7 @@ function App() {
   // Twelve Data WebSocket for provider symbols; US30 is supplied by the authenticated MT5 bridge over HTTP polling.
   useEffect(() => {
     latestLiveTickRef.current = null;
+    selectedLastAcceptedTickMsRef.current = null;
     if (selectedMarket === 'US30') {
       setStreamStatus('HTTP_POLLING');
       setStreamStats(previous => ({...previous, provider:'MT5'}));
@@ -5838,11 +5869,14 @@ function App() {
           if (incomingSymbol !== selectedMarket.toUpperCase()) return;
           const quote = Number(data.price);
           if (!Number.isFinite(quote) || quote <= 0) return;
+          const providerTickMs = normalizeMarketTickTimestamp(data.timestamp, receivedAt.getTime());
+          if (providerTickMs == null || !isMarketTickInOrder(selectedLastAcceptedTickMsRef.current, providerTickMs, quote)) return;
+          selectedLastAcceptedTickMsRef.current = {timestamp:providerTickMs,price:quote};
+          const tickTime = new Date(providerTickMs);
           setMarkets(previous => previous.map(m => m.symbol === selectedMarket ? {...m, price:String(quote), live:true} : m));
-          // Keep the latest tick so a historical HTTP refresh or timeframe switch
-          // can merge it back into the correct current candle.
-          latestLiveTickRef.current = { symbol: selectedMarket, price: quote, time: receivedAt.toISOString() };
-          setCandles(previous => applyLiveTickToCandles(previous, quote, receivedAt, period));
+          // Preserve provider event time; old/out-of-order ticks are rejected above.
+          latestLiveTickRef.current = { symbol: selectedMarket, price: quote, time: tickTime.toISOString() };
+          setCandles(previous => applyLiveTickToCandles(previous, quote, tickTime, period));
           setMarketStatus('LIVE');
           setStreamStatus('CONNECTED');
           setLastUpdated(receivedAt);
