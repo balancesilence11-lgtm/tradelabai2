@@ -1,5 +1,5 @@
 import DerivLivePanel from "./DerivLivePanel";
-import AuthGate from "./AuthGate";import TradingViewChart from "./TradingViewChart";import React, { useEffect, useMemo, useRef, useState } from 'react';
+import CTraderReadOnlyPanel from "./CTraderReadOnlyPanel";import AuthGate from "./AuthGate";import TradingViewChart from "./TradingViewChart";import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import JSZip from 'jszip';
 import { analyzeMarketIntelligence, buildMarketIntelligenceExplanation } from './market-intelligence.js';
@@ -3252,7 +3252,7 @@ function BrokerConnectionsPage() {
         </div>
       </div>
 
-      <div className="dashboard-grid" style={{ marginTop: 18 }}>
+      <CTraderReadOnlyPanel />\n\n      <div className="dashboard-grid" style={{ marginTop: 18 }}>
         <div className="card">
           <div className="card-heading">
             <h3>Deriv Connection</h3>
@@ -5664,6 +5664,8 @@ function App() {
   const [streamStatus, setStreamStatus] = useState('CONNECTING');
   const [streamLastTick, setStreamLastTick] = useState(null);
   const [streamStats, setStreamStats] = useState({provider:'twelve_data', priceUpdates:0, providerMessages:0, priceAgeSeconds:null});
+  const [allSymbolReliability, setAllSymbolReliability] = useState({});
+  const [allSymbolStreamStatus, setAllSymbolStreamStatus] = useState('CONNECTING');
   const [lastUpdated, setLastUpdated] = useState(null);
   const [period, setPeriod] = useState('5min');
   const [candles, setCandles] = useState([]);
@@ -5689,6 +5691,86 @@ function App() {
   ), [markets, search]);
 
   const currentMarket = markets.find(m => m.symbol === selectedMarket);
+
+  // All-symbol market stream reliability observer. Uses batches within the Worker limit,
+  // while the selected-symbol stream remains responsible for chart/candle updates.
+  useEffect(() => {
+    let disposed = false;
+    const sockets = [];
+    const reconnectTimers = [];
+    const reconnectDelays = [1000, 1000];
+    const streamSymbols = supportedSymbols.filter(symbol => symbol !== 'US30');
+    const batches = [];
+    for (let i = 0; i < streamSymbols.length; i += 10) batches.push(streamSymbols.slice(i, i + 10));
+    setAllSymbolStreamStatus('CONNECTING');
+    setAllSymbolReliability(previous => {
+      const next = {...previous};
+      supportedSymbols.forEach(symbol => { next[symbol] = next[symbol] || {provider:'—', price:null, lastUpdate:null, priceUpdates:0, providerMessages:0, status:symbol==='US30'?'HTTP_POLLING':'WAITING'}; });
+      return next;
+    });
+    const connectBatch = (batchIndex) => {
+      if (disposed) return;
+      const symbols = batches[batchIndex];
+      const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      let socket;
+      try { socket = new WebSocket(`${scheme}//${window.location.host}/api/market/stream?symbols=${encodeURIComponent(symbols.join(','))}`); }
+      catch { scheduleReconnect(batchIndex); return; }
+      sockets[batchIndex] = socket;
+      socket.onopen = () => { if (!disposed) setAllSymbolStreamStatus('CONNECTED'); };
+      socket.onmessage = event => {
+        if (disposed) return;
+        let message; try { message = JSON.parse(event.data); } catch { return; }
+        const provider = message.provider || 'unknown';
+        if (message.type === 'market_update' && message.data?.event === 'price') {
+          const symbol = String(message.data.symbol || '').replaceAll('/','').toUpperCase();
+          const price = Number(message.data.price);
+          if (!symbols.includes(symbol) || !Number.isFinite(price) || price <= 0) return;
+          const now = new Date();
+          setAllSymbolReliability(previous => ({...previous,[symbol]:{...(previous[symbol]||{}),provider,price,lastUpdate:now,priceUpdates:(previous[symbol]?.priceUpdates||0)+1,providerMessages:(previous[symbol]?.providerMessages||0)+1,status:'LIVE'}}));
+          setMarkets(previous => previous.map(m => m.symbol === symbol ? {...m,price:String(price),live:true} : m));
+        } else if (['market_message','provider_message','market_error','stream_heartbeat','connected','stream_status'].includes(message.type)) {
+          setAllSymbolReliability(previous => {
+            const next = {...previous};
+            symbols.forEach(symbol => { const row=next[symbol]||{}; next[symbol]={...row,provider:message.provider||row.provider||'—',providerMessages:(row.providerMessages||0)+1,status:message.type==='market_error'?'ERROR':row.lastUpdate?'LIVE':'CONNECTED'}; });
+            return next;
+          });
+          if (message.type === 'market_error') setAllSymbolStreamStatus('DEGRADED');
+        }
+      };
+      socket.onerror = () => { if (!disposed) setAllSymbolStreamStatus('DEGRADED'); };
+      socket.onclose = () => { if (!disposed) { setAllSymbolStreamStatus('RECONNECTING'); scheduleReconnect(batchIndex); } };
+    };
+    function scheduleReconnect(index) {
+      if (disposed) return;
+      reconnectTimers[index] = setTimeout(() => connectBatch(index), reconnectDelays[index]);
+      reconnectDelays[index] = Math.min(reconnectDelays[index]*2,30000);
+    }
+    batches.forEach((_,index) => connectBatch(index));
+    return () => { disposed=true; reconnectTimers.forEach(clearTimeout); sockets.forEach(socket => { if(socket){socket.onopen=null;socket.onmessage=null;socket.onerror=null;socket.onclose=null;socket.close(1000,'All-symbol reliability observer unmounted');} }); };
+  }, []);
+
+  // US30 has no configured provider WebSocket mapping; keep its reliability row
+  // updated independently through the existing authenticated MT5/market HTTP route.
+  useEffect(() => {
+    let active=true;
+    const pollUS30=async()=>{try{const response=await fetch('/api/market?symbol=US30');const data=await response.json();if(!active||!response.ok||!data.ok)return;const price=Number(data.price);if(!Number.isFinite(price)||price<=0)return;const now=new Date();setAllSymbolReliability(previous=>({...previous,US30:{...(previous.US30||{}),provider:data.source||'MT5 / HTTP',price,lastUpdate:now,priceUpdates:(previous.US30?.priceUpdates||0)+1,providerMessages:(previous.US30?.providerMessages||0)+1,status:'LIVE'}}));setMarkets(previous=>previous.map(m=>m.symbol==='US30'?{...m,price:String(price),live:true}:m));}catch{}};
+    pollUS30();const timer=setInterval(pollUS30,5000);return()=>{active=false;clearInterval(timer);};
+  }, []);
+
+  // Age every symbol independently; a connected socket is not proof that each symbol is ticking.
+  useEffect(() => {
+    const timer = setInterval(() => setAllSymbolReliability(previous => {
+      const now=Date.now(), next={...previous};
+      supportedSymbols.forEach(symbol => {
+        const row=next[symbol]||{};
+        if(symbol==='US30') { const age=row.lastUpdate?Math.floor((now-new Date(row.lastUpdate).getTime())/1000):null; next[symbol]={...row,priceAgeSeconds:age,status:age==null?'WAITING':age<=10?'LIVE':age<=45?'DELAYED':'STALE'}; return; }
+        const age=row.lastUpdate?Math.floor((now-new Date(row.lastUpdate).getTime())/1000):null;
+        next[symbol]={...row,priceAgeSeconds:age,status:age==null?(row.status==='ERROR'?'ERROR':'WAITING'):age<=45?'LIVE':age<=120?'DELAYED':'STALE'};
+      });
+      return next;
+    }),5000);
+    return () => clearInterval(timer);
+  }, []);
 
   // Twelve Data WebSocket for provider symbols; US30 is supplied by the authenticated MT5 bridge over HTTP polling.
   useEffect(() => {
