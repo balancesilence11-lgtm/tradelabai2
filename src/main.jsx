@@ -5694,7 +5694,10 @@ function App() {
   const [period, setPeriod] = useState('5min');
   const [candles, setCandles] = useState([]);
   const latestLiveTickRef = useRef(null);
+  const candlesRef = useRef([]);
   const selectedLastAcceptedTickMsRef = useRef(null);
+  const [candleSync, setCandleSync] = useState({status:'WAITING', tickCount:0, appliedTicks:0, ignoredOlderTicks:0, lastTickAt:null, lastTickBucket:null, lastCandleBucket:null, note:'Waiting for a valid live tick and candle history.'});
+  useEffect(() => { candlesRef.current = candles; }, [candles]);
   const [candleLoading, setCandleLoading] = useState(false);
   const [candleError, setCandleError] = useState('');
   const [marketDataHealth, setMarketDataHealth] = useState({status:'WAITING', message:'Waiting for market-data response.', checkedAt:null, source:'/api/market + /api/candles', quoteAgeMs:null, candleAgeMs:null, gaps:0, invalid:0, duplicates:0});
@@ -5876,6 +5879,15 @@ function App() {
           setMarkets(previous => previous.map(m => m.symbol === selectedMarket ? {...m, price:String(quote), live:true} : m));
           // Preserve provider event time; old/out-of-order ticks are rejected above.
           latestLiveTickRef.current = { symbol: selectedMarket, price: quote, time: tickTime.toISOString() };
+          const intervalMs = TIMEFRAME_MS[period] || 300000;
+          const tickBucketMs = Math.floor(providerTickMs / intervalMs) * intervalMs;
+          const existingCandles = candlesRef.current;
+          const lastCandle = existingCandles.at(-1);
+          const lastCandleRawTime = lastCandle?.time ?? lastCandle?.datetime ?? lastCandle?.timestamp;
+          const lastCandleMs = typeof lastCandleRawTime === 'number' ? (lastCandleRawTime < 1e12 ? lastCandleRawTime * 1000 : lastCandleRawTime) : Date.parse(lastCandleRawTime);
+          const lastCandleBucketMs = Number.isFinite(lastCandleMs) ? Math.floor(lastCandleMs / intervalMs) * intervalMs : null;
+          const tickIsOlderThanHistory = lastCandleBucketMs != null && tickBucketMs < lastCandleBucketMs;
+          setCandleSync(previous => ({...previous, status:existingCandles.length===0?'WAITING_HISTORY':tickIsOlderThanHistory?'TICK_BEHIND_HISTORY':'SYNCED', tickCount:previous.tickCount+1, appliedTicks:previous.appliedTicks+(existingCandles.length>0&&!tickIsOlderThanHistory?1:0), ignoredOlderTicks:previous.ignoredOlderTicks+(tickIsOlderThanHistory?1:0), lastTickAt:tickTime, lastTickBucket:new Date(tickBucketMs).toISOString(), lastCandleBucket:lastCandleBucketMs==null?previous.lastCandleBucket:new Date(lastCandleBucketMs).toISOString(), note:existingCandles.length===0?'Valid ticks are arriving; waiting for candle history to load.':tickIsOlderThanHistory?'Tick belongs to an earlier candle bucket and was not allowed to rewrite newer history.':'Live tick is aligned with the selected timeframe candle.'}));
           setCandles(previous => applyLiveTickToCandles(previous, quote, tickTime, period));
           setMarketStatus('LIVE');
           setStreamStatus('CONNECTED');
@@ -5980,6 +5992,10 @@ function App() {
         const matchingTick = latestTick && latestTick.symbol === selectedMarket ? latestTick : null;
         const synchronizedCandles = mergeHistoricalCandlesWithLiveTick(quality.candles, matchingTick, period);
         setCandles(synchronizedCandles);
+        candlesRef.current = synchronizedCandles;
+        const newestCandle = synchronizedCandles.at(-1);
+        const newestCandleTime = newestCandle?.time ? new Date(newestCandle.time) : null;
+        setCandleSync(previous => ({...previous, status:latestTick&&latestTick.symbol===selectedMarket?'SYNCED':'HISTORY_READY', lastCandleBucket:newestCandleTime?new Date(Math.floor(newestCandleTime.getTime()/(TIMEFRAME_MS[period]||300000))*(TIMEFRAME_MS[period]||300000)).toISOString():previous.lastCandleBucket, note:latestTick&&latestTick.symbol===selectedMarket?'Historical bars refreshed and the latest valid stream tick was merged.':'Historical candles loaded; live stream tick has not yet been merged.'}));
         setCandleError('');
         setLastCandleUpdated(new Date());
         setMarketDataHealth(previous=>({...previous,status:quality.stale?'STALE':quality.gaps?'WARNING':'HEALTHY',message:quality.message,checkedAt:new Date(),source:data.source || 'Market + candle API',candleAgeMs:quality.ageMs,gaps:quality.gaps,invalid:quality.invalid,duplicates:quality.duplicates,latestCandleTime:quality.latestTime}));
@@ -6118,6 +6134,16 @@ function App() {
                 <div><div className="stat-label">Latest candle age</div><div className="stat-value" style={{fontSize:17}}>{formatAge(marketDataHealth.candleAgeMs)}</div><div className="muted">Last successful candle refresh: {lastCandleUpdated?lastCandleUpdated.toLocaleTimeString():'Not yet confirmed'}</div></div>
                 <div><div className="stat-label">History quality</div><div className="stat-value" style={{fontSize:17}}>{marketDataHealth.invalid||marketDataHealth.duplicates? 'Issues found':'OHLC checked'}</div><div className="muted">Invalid: {marketDataHealth.invalid||0} · Duplicates: {marketDataHealth.duplicates||0} · Gaps: {marketDataHealth.gaps||0}</div></div>
                 <div><div className="stat-label">Last quality check</div><div className="stat-value" style={{fontSize:17}}>{marketDataHealth.checkedAt?marketDataHealth.checkedAt.toLocaleTimeString():'Waiting'}</div><div className="muted">Quote status: {marketStatus} · candle count: {candles.length}</div></div>
+              </div>
+              <div style={{marginTop:12,padding:12,border:'1px solid #26364e',borderRadius:10}}>
+                <div className="card-heading"><h4>Live Tick → Candle Synchronization</h4><span className="tag">{candleSync.status}</span></div>
+                <div className="stats-grid" style={{marginTop:8}}>
+                  <div><div className="stat-label">Valid stream ticks</div><div className="stat-value" style={{fontSize:17}}>{candleSync.tickCount}</div></div>
+                  <div><div className="stat-label">Ticks applied to candles</div><div className="stat-value" style={{fontSize:17}}>{candleSync.appliedTicks}</div></div>
+                  <div><div className="stat-label">Older ticks ignored</div><div className="stat-value" style={{fontSize:17}}>{candleSync.ignoredOlderTicks}</div></div>
+                  <div><div className="stat-label">Last tick time</div><div className="stat-value" style={{fontSize:14}}>{candleSync.lastTickAt?candleSync.lastTickAt.toLocaleTimeString():'Waiting'}</div><div className="muted">Bucket: {candleSync.lastTickBucket||'—'}</div></div>
+                </div>
+                <p className="muted" role="status" style={{margin:'8px 0 0',lineHeight:1.6}}>{candleSync.note}</p>
               </div>
               <p className="muted" role="status" style={{margin:'12px 0 0',lineHeight:1.6}}>{marketDataHealth.message} Stale candles can occur during weekends, holidays or instrument session closures. Time gaps are reported for review and are not automatically treated as missing tradable bars.</p>
             </div>
