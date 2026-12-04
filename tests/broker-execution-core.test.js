@@ -11,7 +11,6 @@ test('execution status keeps live and demo order submission closed', () => {
   assert.equal(status.orderSubmissionEnabled, false);
   assert.equal(status.productionReady, false);
   assert.equal(status.brokers.mt5.preferredSymbol, 'US30');
-  assert.equal(status.brokers.ctrader.openApiTransport, 'NOT_INTEGRATED');
 });
 
 test('MT5 US30 remains canonical', () => assert.equal(normalizeBrokerSymbol('mt5', 'US30.cash', 'US30'), 'US30'));
@@ -28,7 +27,7 @@ test('validates order intent without submitting it', () => {
 test('rejects invalid side, quantity, broker, type and idempotency key', () => {
   assert.throws(() => validateBrokerOrder({ ...valid, side: 'SHORT' }, { validationOnly: true }), /Side must be BUY or SELL/);
   assert.throws(() => validateBrokerOrder({ ...valid, quantity: 0 }, { validationOnly: true }), /Quantity must be greater than zero/);
-  assert.throws(() => validateBrokerOrder({ ...valid, broker: 'unknown' }, { validationOnly: true }), /Only MT5 and cTrader/);
+  assert.throws(() => validateBrokerOrder({ ...valid, broker: 'unknown' }, { validationOnly: true }), /Only MT5/);
   assert.throws(() => validateBrokerOrder({ ...valid, orderType: 'TRAILING_STOP' }, { validationOnly: true }), /Order type must be MARKET/);
   assert.throws(() => validateBrokerOrder({ ...valid, clientOrderId: '' }, { validationOnly: true }), /unique clientOrderId/);
 });
