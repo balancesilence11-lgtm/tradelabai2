@@ -1092,7 +1092,19 @@ async function handleMT5BridgeIngest(request, env) {
   const configuredToken = String(env.MT5_BRIDGE_TOKEN || "").trim();
   const suppliedToken = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
   if (!configuredToken || !constantTimeEqual(suppliedToken, configuredToken)) {
-    return json({ ok: false, error: "Unauthorized bridge request." }, 401);
+    // Temporary non-secret auth diagnostics: never return or log token contents.
+    return json({
+      ok: false,
+      error: "Unauthorized bridge request.",
+      authDiagnostic: {
+        configuredSecretPresent: Boolean(configuredToken),
+        configuredTokenLength: configuredToken.length,
+        authorizationHeaderPresent: Boolean(request.headers.get("Authorization")),
+        bearerPrefixPresent: /^Bearer\s+/i.test(String(request.headers.get("Authorization") || "")),
+        suppliedTokenLength: suppliedToken.length,
+        lengthsMatch: configuredToken.length === suppliedToken.length
+      }
+    }, 401);
   }
   if (!env.DB) return json({ ok: false, error: "Market database is not configured." }, 503);
   const declaredLength = Number(request.headers.get("Content-Length") || 0);
