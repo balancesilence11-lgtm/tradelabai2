@@ -1092,19 +1092,7 @@ async function handleMT5BridgeIngest(request, env) {
   const configuredToken = String(env.MT5_BRIDGE_TOKEN || "").trim();
   const suppliedToken = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
   if (!configuredToken || !constantTimeEqual(suppliedToken, configuredToken)) {
-    // Temporary non-secret auth diagnostics: never return or log token contents.
-    return json({
-      ok: false,
-      error: "Unauthorized bridge request.",
-      authDiagnostic: {
-        configuredSecretPresent: Boolean(configuredToken),
-        configuredTokenLength: configuredToken.length,
-        authorizationHeaderPresent: Boolean(request.headers.get("Authorization")),
-        bearerPrefixPresent: /^Bearer\s+/i.test(String(request.headers.get("Authorization") || "")),
-        suppliedTokenLength: suppliedToken.length,
-        lengthsMatch: configuredToken.length === suppliedToken.length
-      }
-    }, 401);
+    return json({ ok: false, error: "Unauthorized bridge request." }, 401);
   }
   if (!env.DB) return json({ ok: false, error: "Market database is not configured." }, 503);
   const declaredLength = Number(request.headers.get("Content-Length") || 0);
@@ -1868,6 +1856,25 @@ async function getSignalPerformance(env, user, url) {
       error: 'Signal performance storage is not configured. Apply the Phase 6 D1 migration first.'
     }, 503);
   }
+}
+
+
+async function handleAIScreenshotAnalysis(request, env, user) {
+  if (request.method !== "POST") return json({ok:false,error:"Method not allowed"},405,{Allow:"POST"});
+  if (!env.OPENAI_API_KEY) return json({ok:false,error:"Screenshot vision analysis is not configured. Add the OPENAI_API_KEY Worker secret to enable it."},503);
+  let body; try { body=await request.json(); } catch { return json({ok:false,error:"Invalid JSON request."},400); }
+  const image=String(body.image||""); const mimeType=String(body.mimeType||"");
+  if (!/^(image\/png|image\/jpeg|image\/webp)$/.test(mimeType) || !image || image.length>11_200_000) return json({ok:false,error:"Upload a PNG, JPEG or WebP image up to 8 MB."},400);
+  const symbol=String(body.symbol||"Unknown").slice(0,20), timeframe=String(body.timeframe||"Unknown").slice(0,10);
+  try {
+    const response=await fetch("https://api.openai.com/v1/chat/completions",{method:"POST",headers:{Authorization:`Bearer ${env.OPENAI_API_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({model:"gpt-4o-mini",temperature:0.2,max_tokens:900,response_format:{type:"json_object"},messages:[{role:"system",content:"You are a cautious technical chart analyst. Inspect only visible evidence; do not invent prices, symbol, timeframe or unseen data. Output JSON fields direction (BUY, SELL, WAIT), confidence (0-100, confidence in visual setup not win probability), summary, reasoning, entry, stopLoss, takeProfit, invalidation, observations (array). If chart is ambiguous or setup weak, direction WAIT and use null for unreliable levels. Mention screenshot limitations. No guaranteed predictions."},{role:"user",content:[{type:"text",text:`Assess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.`},{type:"image_url",image_url:{url:`data:${mimeType};base64,${image}`,detail:"high"}}]} })});
+    if(!response.ok){const t=await response.text();console.error("Vision provider error",response.status,t.slice(0,500));return json({ok:false,error:response.status===429?"Vision AI rate limit reached. Try again later.":"Vision AI provider request failed. Check the Worker secret/provider configuration."},502);}
+    const payload=await response.json(); const content=payload.choices?.[0]?.message?.content; if(!content)return json({ok:false,error:"Vision AI returned an empty result."},502);
+    let analysis;try{analysis=JSON.parse(content);}catch{return json({ok:false,error:"Vision AI returned an unreadable analysis."},502);}
+    if(!["BUY","SELL","WAIT"].includes(analysis.direction))analysis.direction="WAIT";
+    analysis.confidence=Math.max(0,Math.min(100,Number(analysis.confidence)||0));
+    return json({ok:true,analysis,model:"gpt-4o-mini",advisoryOnly:true});
+  }catch(error){console.error("Screenshot AI analysis error",error.message);return json({ok:false,error:"Unable to reach screenshot vision service."},502);}
 }
 
 /* =========================================
@@ -10350,6 +10357,7 @@ async function routeRequest(request, env, ctx) {
         return await handleMarketIntelligence(request, env, url);
       }
 
+      if (path === "/api/ai/screenshot-analysis") { return await handleAIScreenshotAnalysis(request, env, user); }
       if (["/api/ai/signals", "/api/ai/signals/history", "/api/ai/signals/record", "/api/ai/signals/performance"].includes(path)) {
         return await handleAISignals(request, env, url, user);
       }
