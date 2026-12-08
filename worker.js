@@ -1861,63 +1861,38 @@ async function getSignalPerformance(env, user, url) {
 
 async function handleAIScreenshotAnalysis(request, env, user) {
   if (request.method !== "POST") return json({ok:false,error:"Method not allowed"},405,{Allow:"POST"});
-  if (!env.OPENAI_API_KEY) return json({ok:false,error:"Screenshot vision analysis is not configured. Add the OPENAI_API_KEY Worker secret to enable it."},503);
   let body; try { body=await request.json(); } catch { return json({ok:false,error:"Invalid JSON request."},400); }
   const image=String(body.image||""); const mimeType=String(body.mimeType||"");
   if (!/^(image\/png|image\/jpeg|image\/webp)$/.test(mimeType) || !image || image.length>11_200_000) return json({ok:false,error:"Upload a PNG, JPEG or WebP image up to 8 MB."},400);
   const symbol=String(body.symbol||"Unknown").slice(0,20), timeframe=String(body.timeframe||"Unknown").slice(0,10);
+  const provider=String(body.provider||"gemini").toLowerCase()==="openai"?"openai":"gemini";
+  const systemPrompt="You are a cautious technical chart analyst. Inspect only visible evidence; do not invent prices, symbol, timeframe or unseen data. Output JSON fields direction (BUY, SELL, WAIT), confidence (0-100, confidence in visual setup not win probability), summary, reasoning, entry, stopLoss, takeProfit, invalidation, observations (array). If chart is ambiguous or setup weak, direction WAIT and use null for unreliable levels. Mention screenshot limitations. No guaranteed predictions.";
   try {
-    const requestBody = {
-      model: "gpt-4o-mini",
-      temperature: 0.2,
-      max_tokens: 900,
-      response_format: { type: "json_object" },
-      messages: [
-        {
-          role: "system",
-          content: "You are a cautious technical chart analyst. Inspect only visible evidence; do not invent prices, symbol, timeframe or unseen data. Output JSON fields direction (BUY, SELL, WAIT), confidence (0-100, confidence in visual setup not win probability), summary, reasoning, entry, stopLoss, takeProfit, invalidation, observations (array). If chart is ambiguous or setup weak, direction WAIT and use null for unreliable levels. Mention screenshot limitations. No guaranteed predictions."
-        },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: `Assess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.` },
-            { type: "image_url", image_url: { url: `data:${mimeType};base64,${image}`, detail: "high" } }
-          ]
-        }
-      ]
-    };
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify(requestBody)
-    });
-    if(!response.ok){
-      const raw=await response.text();
-      let providerError={};
-      try{providerError=JSON.parse(raw)?.error||{};}catch{}
-      const providerCode=String(providerError.code||"").toLowerCase();
-      const providerType=String(providerError.type||"").toLowerCase();
-      const providerMessage=String(providerError.message||"").toLowerCase();
-      // Log only provider error classification/status; never log the image or API key.
-      console.error("Vision provider error",response.status,providerCode,providerType);
-      if(response.status===429){
-        const quotaExhausted=providerCode.includes("insufficient_quota")||providerType.includes("insufficient_quota")||providerMessage.includes("quota")||providerMessage.includes("billing");
-        const retryHeader=response.headers.get("retry-after");
-        let retryAfter=retryHeader&&/^\d+$/.test(retryHeader)?Math.max(1,Math.min(3600,Number(retryHeader))):null;
-        if(quotaExhausted){
-          return json({ok:false,error:"OpenAI API quota or billing limit reached. Check API billing, available credits and project usage limits in the OpenAI Platform, then retry. Your ChatGPT subscription does not include API usage.",code:"VISION_QUOTA_EXHAUSTED",retryable:false},429);
-        }
-        return json({ok:false,error:"OpenAI Vision is temporarily rate-limited. Wait a little before retrying; repeated requests will not bypass the provider limit.",code:"VISION_RATE_LIMITED",retryable:true,retryAfterSeconds:retryAfter},429,retryAfter?{"Retry-After":String(retryAfter)}:{});
-      }
-      if(response.status===401||response.status===403)return json({ok:false,error:"OpenAI rejected the Vision API key or project permissions. Verify the OPENAI_API_KEY Worker secret and API project access.",code:"VISION_AUTH_ERROR",retryable:false},502);
-      return json({ok:false,error:"Vision AI provider request failed (HTTP "+response.status+"). Check OpenAI API status, project limits and Worker configuration.",code:"VISION_PROVIDER_ERROR",retryable:false},502);
+    let response, model;
+    if(provider==="gemini"){
+      const apiKey=env.GEMINI_API_KEY||env.GOOGLE_GEMINI_API_KEY;
+      if(!apiKey)return json({ok:false,error:"Gemini is selected but not configured. Add the GEMINI_API_KEY Worker secret from Google AI Studio."},503);
+      model=env.GEMINI_VISION_MODEL||"gemini-3.8-flash";
+      response=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contents:[{role:"user",parts:[{text:`${systemPrompt}\n\nAssess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.`},{inlineData:{mimeType,data:image}}]}],generationConfig:{temperature:0.2,maxOutputTokens:900,responseMimeType:"application/json"}})});
+    }else{
+      if(!env.OPENAI_API_KEY)return json({ok:false,error:"OpenAI is selected but not configured. Add the OPENAI_API_KEY Worker secret, or switch provider to Gemini."},503);
+      model=env.OPENAI_VISION_MODEL||"gpt-4o-mini";
+      response=await fetch("https://api.openai.com/v1/chat/completions",{method:"POST",headers:{Authorization:`Bearer ${env.OPENAI_API_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({model,temperature:0.2,max_tokens:900,response_format:{type:"json_object"},messages:[{role:"system",content:systemPrompt},{role:"user",content:[{type:"text",text:`Assess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.`},{type:"image_url",image_url:{url:`data:${mimeType};base64,${image}`,detail:"high"}}]}]})});
     }
-    const payload=await response.json(); const content=payload.choices?.[0]?.message?.content; if(!content)return json({ok:false,error:"Vision AI returned an empty result."},502);
-    let analysis;try{analysis=JSON.parse(content);}catch{return json({ok:false,error:"Vision AI returned an unreadable analysis."},502);}
+    if(!response.ok){
+      const raw=await response.text(); console.error("Screenshot vision provider error",provider,response.status,raw.slice(0,500));
+      if(response.status===429)return json({ok:false,error:`${provider==="gemini"?"Gemini":"OpenAI"} vision rate/quota limit reached. Check provider free-tier quota, billing and rate limits before retrying.`},429);
+      if(response.status===401||response.status===403)return json({ok:false,error:`${provider==="gemini"?"Gemini":"OpenAI"} API key or project permission was rejected. Check the Worker secret and provider project.`},502);
+      return json({ok:false,error:`${provider==="gemini"?"Gemini":"OpenAI"} vision request failed (HTTP ${response.status}). Check provider status and model access.`},502);
+    }
+    const payload=await response.json();
+    const content=provider==="gemini"?(payload.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join(""):payload.choices?.[0]?.message?.content;
+    if(!content)return json({ok:false,error:"Vision AI returned an empty result. Try a clearer chart screenshot."},502);
+    let analysis;try{analysis=JSON.parse(content.replace(/^```(?:json)?\s*/i,"").replace(/\s*```$/,""));}catch{return json({ok:false,error:"Vision AI returned an unreadable analysis. Retry once or use a clearer screenshot."},502);}
     if(!["BUY","SELL","WAIT"].includes(analysis.direction))analysis.direction="WAIT";
     analysis.confidence=Math.max(0,Math.min(100,Number(analysis.confidence)||0));
-    return json({ok:true,analysis,model:"gpt-4o-mini",advisoryOnly:true});
-  }catch(error){console.error("Screenshot AI analysis error",error.message);return json({ok:false,error:"Unable to reach screenshot vision service."},502);}
+    return json({ok:true,analysis,provider,model,advisoryOnly:true});
+  }catch(error){console.error("Screenshot AI analysis error",provider,error.message);return json({ok:false,error:"Unable to reach screenshot vision service. Check provider connectivity and retry."},502);}
 }
 
 /* =========================================
