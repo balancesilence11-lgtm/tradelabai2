@@ -1891,7 +1891,27 @@ async function handleAIScreenshotAnalysis(request, env, user) {
       headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
       body: JSON.stringify(requestBody)
     });
-    if(!response.ok){const t=await response.text();console.error("Vision provider error",response.status,t.slice(0,500));return json({ok:false,error:response.status===429?"Vision AI rate limit reached. Try again later.":"Vision AI provider request failed. Check the Worker secret/provider configuration."},502);}
+    if(!response.ok){
+      const raw=await response.text();
+      let providerError={};
+      try{providerError=JSON.parse(raw)?.error||{};}catch{}
+      const providerCode=String(providerError.code||"").toLowerCase();
+      const providerType=String(providerError.type||"").toLowerCase();
+      const providerMessage=String(providerError.message||"").toLowerCase();
+      // Log only provider error classification/status; never log the image or API key.
+      console.error("Vision provider error",response.status,providerCode,providerType);
+      if(response.status===429){
+        const quotaExhausted=providerCode.includes("insufficient_quota")||providerType.includes("insufficient_quota")||providerMessage.includes("quota")||providerMessage.includes("billing");
+        const retryHeader=response.headers.get("retry-after");
+        let retryAfter=retryHeader&&/^\d+$/.test(retryHeader)?Math.max(1,Math.min(3600,Number(retryHeader))):null;
+        if(quotaExhausted){
+          return json({ok:false,error:"OpenAI API quota or billing limit reached. Check API billing, available credits and project usage limits in the OpenAI Platform, then retry. Your ChatGPT subscription does not include API usage.",code:"VISION_QUOTA_EXHAUSTED",retryable:false},429);
+        }
+        return json({ok:false,error:"OpenAI Vision is temporarily rate-limited. Wait a little before retrying; repeated requests will not bypass the provider limit.",code:"VISION_RATE_LIMITED",retryable:true,retryAfterSeconds:retryAfter},429,retryAfter?{"Retry-After":String(retryAfter)}:{});
+      }
+      if(response.status===401||response.status===403)return json({ok:false,error:"OpenAI rejected the Vision API key or project permissions. Verify the OPENAI_API_KEY Worker secret and API project access.",code:"VISION_AUTH_ERROR",retryable:false},502);
+      return json({ok:false,error:"Vision AI provider request failed (HTTP "+response.status+"). Check OpenAI API status, project limits and Worker configuration.",code:"VISION_PROVIDER_ERROR",retryable:false},502);
+    }
     const payload=await response.json(); const content=payload.choices?.[0]?.message?.content; if(!content)return json({ok:false,error:"Vision AI returned an empty result."},502);
     let analysis;try{analysis=JSON.parse(content);}catch{return json({ok:false,error:"Vision AI returned an unreadable analysis."},502);}
     if(!["BUY","SELL","WAIT"].includes(analysis.direction))analysis.direction="WAIT";
