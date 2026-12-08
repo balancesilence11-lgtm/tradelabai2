@@ -1859,6 +1859,29 @@ async function getSignalPerformance(env, user, url) {
 }
 
 
+async function screenshotVisionFetch(url, options, provider) {
+  // Avoid gateway timeout by bounding each upstream call and retrying transient failures once.
+  const attempts = 2;
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort("vision upstream timeout"), 25000);
+    try {
+      const response = await fetch(url, { ...options, signal: controller.signal });
+      clearTimeout(timer);
+      if (response.ok || ![408, 500, 502, 503, 504, 524].includes(response.status) || attempt === attempts - 1) return response;
+      // Retry only transient upstream/server/gateway errors, never auth/quota/model errors.
+      await new Promise(resolve => setTimeout(resolve, 1200 + Math.floor(Math.random() * 600)));
+    } catch (error) {
+      clearTimeout(timer);
+      lastError = error;
+      if (attempt === attempts - 1) break;
+      await new Promise(resolve => setTimeout(resolve, 1200 + Math.floor(Math.random() * 600)));
+    }
+  }
+  throw new Error(`${provider} Vision timed out or could not connect after one retry. Please retry shortly; live-market context remains advisory.`);
+}
+
 async function handleAIScreenshotAnalysis(request, env, user) {
   if (request.method !== "POST") return json({ok:false,error:"Method not allowed"},405,{Allow:"POST"});
   let body; try { body=await request.json(); } catch { return json({ok:false,error:"Invalid JSON request."},400); }
@@ -1878,16 +1901,17 @@ async function handleAIScreenshotAnalysis(request, env, user) {
       const apiKey=env.GEMINI_API_KEY||env.GOOGLE_GEMINI_API_KEY;
       if(!apiKey)return json({ok:false,error:"Gemini is selected but not configured. Add the GEMINI_API_KEY Worker secret from Google AI Studio."},503);
       model=env.GEMINI_VISION_MODEL||"gemini-3.8-flash";
-      response=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contents:[{role:"user",parts:[{text:`${systemPrompt}\n\nAssess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.\n\nLIVE MARKET CONTEXT: ${JSON.stringify({quote:contextQuote,quoteSource:String(liveContext.quoteSource||"Market API").slice(0,80),quoteTimestamp:String(liveContext.quoteTimestamp||"").slice(0,40),quoteAgeMs:Number(liveContext.quoteAgeMs||0),interval:timeframe,candleSource:String(liveContext.candleSource||"Candle API").slice(0,80),candleTimestamp:String(liveContext.candleTimestamp||"").slice(0,40),candles:contextCandles})}. Compare the screenshot visible price and structure with this current quote and recent candles. Return liveCrossCheck status (ALIGNED, CONFLICT, or UNVERIFIABLE), livePrice, quoteAgeMs, and note. If screenshot price is unreadable or visual direction conflicts with candle context, set direction WAIT. Never call quote real-time if quoteAgeMs exceeds 30 seconds.`},{inlineData:{mimeType,data:image}}]}],generationConfig:{temperature:0.2,maxOutputTokens:900,responseMimeType:"application/json"}})});
+      response=await screenshotVisionFetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contents:[{role:"user",parts:[{text:`${systemPrompt}\n\nAssess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.\n\nLIVE MARKET CONTEXT: ${JSON.stringify({quote:contextQuote,quoteSource:String(liveContext.quoteSource||"Market API").slice(0,80),quoteTimestamp:String(liveContext.quoteTimestamp||"").slice(0,40),quoteAgeMs:Number(liveContext.quoteAgeMs||0),interval:timeframe,candleSource:String(liveContext.candleSource||"Candle API").slice(0,80),candleTimestamp:String(liveContext.candleTimestamp||"").slice(0,40),candles:contextCandles})}. Compare the screenshot visible price and structure with this current quote and recent candles. Return liveCrossCheck status (ALIGNED, CONFLICT, or UNVERIFIABLE), livePrice, quoteAgeMs, and note. If screenshot price is unreadable or visual direction conflicts with candle context, set direction WAIT. Never call quote real-time if quoteAgeMs exceeds 30 seconds.`},{inlineData:{mimeType,data:image}}]}],generationConfig:{temperature:0.2,maxOutputTokens:900,responseMimeType:"application/json"}})},"Gemini");
     }else{
       if(!env.OPENAI_API_KEY)return json({ok:false,error:"OpenAI is selected but not configured. Add the OPENAI_API_KEY Worker secret, or switch provider to Gemini."},503);
       model=env.OPENAI_VISION_MODEL||"gpt-4o-mini";
-      response=await fetch("https://api.openai.com/v1/chat/completions",{method:"POST",headers:{Authorization:`Bearer ${env.OPENAI_API_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({model,temperature:0.2,max_tokens:900,response_format:{type:"json_object"},messages:[{role:"system",content:systemPrompt},{role:"user",content:[{type:"text",text:`Assess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.\n\nLIVE MARKET CONTEXT: ${JSON.stringify({quote:contextQuote,quoteSource:String(liveContext.quoteSource||"Market API").slice(0,80),quoteTimestamp:String(liveContext.quoteTimestamp||"").slice(0,40),quoteAgeMs:Number(liveContext.quoteAgeMs||0),interval:timeframe,candleSource:String(liveContext.candleSource||"Candle API").slice(0,80),candleTimestamp:String(liveContext.candleTimestamp||"").slice(0,40),candles:contextCandles})}. Compare the screenshot visible price and structure with this current quote and recent candles. Return liveCrossCheck status (ALIGNED, CONFLICT, or UNVERIFIABLE), livePrice, quoteAgeMs, and note. If screenshot price is unreadable or visual direction conflicts with candle context, set direction WAIT. Never call quote real-time if quoteAgeMs exceeds 30 seconds.`},{type:"image_url",image_url:{url:`data:${mimeType};base64,${image}`,detail:"high"}}]}]})});
+      response=await screenshotVisionFetch("https://api.openai.com/v1/chat/completions",{method:"POST",headers:{Authorization:`Bearer ${env.OPENAI_API_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({model,temperature:0.2,max_tokens:900,response_format:{type:"json_object"},messages:[{role:"system",content:systemPrompt},{role:"user",content:[{type:"text",text:`Assess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.\n\nLIVE MARKET CONTEXT: ${JSON.stringify({quote:contextQuote,quoteSource:String(liveContext.quoteSource||"Market API").slice(0,80),quoteTimestamp:String(liveContext.quoteTimestamp||"").slice(0,40),quoteAgeMs:Number(liveContext.quoteAgeMs||0),interval:timeframe,candleSource:String(liveContext.candleSource||"Candle API").slice(0,80),candleTimestamp:String(liveContext.candleTimestamp||"").slice(0,40),candles:contextCandles})}. Compare the screenshot visible price and structure with this current quote and recent candles. Return liveCrossCheck status (ALIGNED, CONFLICT, or UNVERIFIABLE), livePrice, quoteAgeMs, and note. If screenshot price is unreadable or visual direction conflicts with candle context, set direction WAIT. Never call quote real-time if quoteAgeMs exceeds 30 seconds.`},{type:"image_url",image_url:{url:`data:${mimeType};base64,${image}`,detail:"high"}}]}]}},"OpenAI");
     }
     if(!response.ok){
       const raw=await response.text(); console.error("Screenshot vision provider error",provider,response.status,raw.slice(0,500));
       if(response.status===429)return json({ok:false,error:`${provider==="gemini"?"Gemini":"OpenAI"} vision rate/quota limit reached. Check provider free-tier quota, billing and rate limits before retrying.`},429);
       if(response.status===401||response.status===403)return json({ok:false,error:`${provider==="gemini"?"Gemini":"OpenAI"} API key or project permission was rejected. Check the Worker secret and provider project.`},502);
+      if(response.status===524||response.status===408||response.status===504)return json({ok:false,error:`${provider==="gemini"?"Gemini":"OpenAI"} Vision timed out (HTTP ${response.status}) after one automatic retry. Try again shortly; check model availability if it continues.`},504);
       return json({ok:false,error:`${provider==="gemini"?"Gemini":"OpenAI"} vision request failed (HTTP ${response.status}). Check provider status and model access.`},502);
     }
     const payload=await response.json();
@@ -1900,7 +1924,7 @@ async function handleAIScreenshotAnalysis(request, env, user) {
     const liveCrossCheck={quote:contextQuote,quoteSource:String(liveContext.quoteSource||"Market API").slice(0,80),quoteTimestamp:String(liveContext.quoteTimestamp||"").slice(0,40),quoteAgeMs:Number(liveContext.quoteAgeMs||0),interval:timeframe,candleSource:String(liveContext.candleSource||"Candle API").slice(0,80),candleTimestamp:String(liveContext.candleTimestamp||"").slice(0,40),candles:contextCandles};
     if(Number(liveContext.quoteAgeMs||0)>30000){analysis.confidence=Math.min(analysis.confidence,35);analysis.summary="Live quote is stale; WAIT until market data refreshes. "+String(analysis.summary||"");}
     return json({ok:true,analysis,liveCrossCheck,provider,model,advisoryOnly:true});
-  }catch(error){console.error("Screenshot AI analysis error",provider,error.message);return json({ok:false,error:"Unable to reach screenshot vision service. Check provider connectivity and retry."},502);}
+  }catch(error){console.error("Screenshot AI analysis error",provider,error.message);return json({ok:false,error:String(error.message||"").includes("timed out")?error.message:"Unable to reach screenshot vision service after a retry. Check provider connectivity and try again."},504);}
 }
 
 /* =========================================
