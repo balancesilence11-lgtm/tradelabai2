@@ -1,5 +1,5 @@
 import DerivLivePanel from "./DerivLivePanel";
-import AuthGate from "./AuthGate";import TradingViewChart from "./TradingViewChart";import React, { useEffect, useMemo, useRef, useState } from 'react';
+import CTraderReadOnlyPanel from "./CTraderReadOnlyPanel";import AuthGate from "./AuthGate";import TradingViewChart from "./TradingViewChart";import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import JSZip from 'jszip';
 import { analyzeMarketIntelligence, buildMarketIntelligenceExplanation } from './market-intelligence.js';
@@ -749,6 +749,14 @@ function IndicatorSuite({candles,symbol}){
   </div>;
 }
 
+
+
+function ScreenshotMarketAnalysis({ symbol, timeframe }) {
+  const [file, setFile] = useState(null), [preview, setPreview] = useState(''), [busy, setBusy] = useState(false), [result, setResult] = useState(null), [error, setError] = useState('');
+  const choose = e => { const f=e.target.files?.[0]; setError('');setResult(null); if(!f)return; if(!['image/png','image/jpeg','image/webp'].includes(f.type)){setError('Please choose a PNG, JPEG or WebP chart screenshot.');return;} if(f.size>8*1024*1024){setError('Image must be 8 MB or smaller.');return;} setFile(f);setPreview(URL.createObjectURL(f)); };
+  const analyze = async () => { if(!file)return;setBusy(true);setError('');setResult(null);try{const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result).split(',')[1]);r.onerror=reject;r.readAsDataURL(file);});const res=await fetch('/api/ai/screenshot-analysis',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({image:data,mimeType:file.type,symbol,timeframe})});const json=await res.json();if(!res.ok||!json.ok)throw new Error(json.error||'Screenshot analysis failed.');setResult(json.analysis);}catch(e){setError(e.message||'Unable to analyze screenshot.');}finally{setBusy(false);}};
+  return <div className="card" style={{marginTop:18}}><div className="card-heading"><h3>Screenshot Market Analysis</h3><span className="tag">Vision AI · Advisory only</span></div><p className="muted">Upload a clear chart screenshot from MT5, TradingView or another charting platform. AI will assess visible structure and return BUY, SELL or WAIT with reasoning. Prices and levels may be approximate if chart labels are unclear.</p><div style={{display:'flex',gap:12,alignItems:'center',flexWrap:'wrap'}}><input type="file" accept="image/png,image/jpeg,image/webp" onChange={choose}/><span className="muted">Context: {symbol} · {timeframe}</span></div>{preview&&<img src={preview} alt="Selected chart screenshot" style={{display:'block',maxWidth:'100%',maxHeight:420,marginTop:14,borderRadius:8}}/>}<button className="btn btn-primary" style={{marginTop:14}} disabled={!file||busy} onClick={analyze}>{busy?'Analyzing chart…':'Analyze Screenshot'}</button>{error&&<div className="signal" style={{marginTop:12,borderColor:'#ef4444'}}>{error}</div>}{result&&<div style={{marginTop:16}}><div className="signal"><span>AI Direction</span><strong style={{color:result.direction==='BUY'?'#20d6a1':result.direction==='SELL'?'#ef4444':'#fbbf24'}}>{result.direction||'WAIT'} · {result.confidence||'—'}% confidence</strong></div><div className="signal"><span>Market read</span><strong>{result.summary||'—'}</strong></div><p>{result.reasoning}</p><div className="signal"><span>Entry</span><strong>{result.entry||'Not reliably identifiable'}</strong></div><div className="signal"><span>Stop loss</span><strong>{result.stopLoss||'Not reliably identifiable'}</strong></div><div className="signal"><span>Take profit</span><strong>{result.takeProfit||'Not reliably identifiable'}</strong></div><div className="signal"><span>Invalidation</span><strong>{result.invalidation||'—'}</strong></div>{Array.isArray(result.observations)&&<ul>{result.observations.map((x,i)=><li key={i}>{x}</li>)}</ul>}<div className="muted" style={{marginTop:10}}>Screenshot-only visual assessment—not a verified live quote or guaranteed signal. Confirm levels against current market data and apply your risk controls. No orders are placed.</div></div>}</div>;
+}
 
 // TradeLab AI Advanced Signals Engine V1
 // Transparent, candle-based analysis. Confluence is NOT win probability.
@@ -3266,7 +3274,7 @@ function BrokerConnectionsPage() {
         </div>
       </div>
 
-      <div className="dashboard-grid" style={{ marginTop: 18 }}>
+      <CTraderReadOnlyPanel />\n\n      <div className="dashboard-grid" style={{ marginTop: 18 }}>
         <div className="card">
           <div className="card-heading">
             <h3>Deriv Connection</h3>
@@ -6264,6 +6272,7 @@ function App() {
           </> : activePage === 'AI Analysis' ? <>
             <div className="welcome"><div><h1>AI Market Analysis</h1><div className="muted">Multi-factor technical assessment for the selected market.</div></div><div className="demo-badge">● TRANSPARENT RULES ENGINE</div></div>
             <AIAnalysisPanel candles={candles} symbol={selectedMarket} timeframe={period}/>
+            <ScreenshotMarketAnalysis symbol={selectedMarket} timeframe={period}/> 
             <div className="card" style={{marginTop:18}}><div className="card-heading"><h3>Analysis timeframe</h3><span className="muted">Current instrument: {selectedMarket}</span></div><div className="periods">{[['1min','1m'],['5min','5m'],['15min','15m'],['30min','30m'],['1h','1h'],['4h','4h']].map(([v,l])=><button key={v} className={`period-btn ${period===v?'active':''}`} onClick={()=>setPeriod(v)}>{l}</button>)}</div></div>
           </> : activePage === 'AI Assistant' ? <AIAssistant candles={candles} symbol={selectedMarket} timeframe={period}/> : activePage === 'Performance Analytics' ? <PerformanceAnalyticsPage/> : activePage === 'Paper Performance' ? <PaperPerformancePage/> : activePage === 'Paper Data Backup' ? <PaperDataBackupPage/> : activePage === 'Strategy Lab' ? <StrategyLab candles={candles} symbol={selectedMarket} timeframe={period} loading={candleLoading} error={candleError}/> : activePage === 'Risk Centre' ? <RiskCentre symbol={selectedMarket} marketPrice={currentMarket?.price}/> : activePage === 'Portfolio Risk' ? <PortfolioRiskPage/> : activePage === 'Trade Journal' ? <TradeJournal defaultSymbol={selectedMarket} marketPrice={currentMarket?.price}/> : activePage === 'Smart Scanner' ? <SmartScanner selectedMarket={selectedMarket} onSelectMarket={symbol => {setSelectedMarket(symbol);setActivePage('Market Analysis');}} onSendToPlanner={result => { localStorage.setItem('tradelab_scanner_plan_draft_v1', JSON.stringify({symbol:result.symbol,signal:result.signal,entry:result.price,atr:result.atr,timeframe:period,scannedAt:result.scannedAt,quality:result.signalQuality})); setSelectedMarket(result.symbol); setActivePage('Trade Planner'); }} timeframe={period} onTimeframeChange={setPeriod}/> : activePage === 'Trading Terminal' ? <TradingTerminalPage symbol={selectedMarket} price={currentMarket?.price} candles={candles}/> : activePage === 'MT5 Execution' ? <MT5ExecutionPage/> : activePage === 'Automation Centre' ? <AutomationCentrePage candles={candles} symbol={selectedMarket} timeframe={period}/> : activePage === 'Account Overview' ? <AccountOverviewPage trades={trades}/> : activePage === 'Broker Connections' ? <DerivLivePanel/> : activePage === 'Security Centre' ? <SecurityCentrePage/> : activePage === 'Billing & Subscription' ? <BillingSubscriptionPage/> : activePage === 'Settings' ? <SettingsPage/> : <div className="card page-placeholder"><div><Sparkles size={35} color="#20d6a1"/><h2>{activePage}</h2>
             <p>This module is part of the TradeLab AI Pro development plan.</p>
