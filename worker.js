@@ -1867,7 +1867,30 @@ async function handleAIScreenshotAnalysis(request, env, user) {
   if (!/^(image\/png|image\/jpeg|image\/webp)$/.test(mimeType) || !image || image.length>11_200_000) return json({ok:false,error:"Upload a PNG, JPEG or WebP image up to 8 MB."},400);
   const symbol=String(body.symbol||"Unknown").slice(0,20), timeframe=String(body.timeframe||"Unknown").slice(0,10);
   try {
-    const response=await fetch("https://api.openai.com/v1/chat/completions",{method:"POST",headers:{Authorization:`Bearer ${env.OPENAI_API_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({model:"gpt-4o-mini",temperature:0.2,max_tokens:900,response_format:{type:"json_object"},messages:[{role:"system",content:"You are a cautious technical chart analyst. Inspect only visible evidence; do not invent prices, symbol, timeframe or unseen data. Output JSON fields direction (BUY, SELL, WAIT), confidence (0-100, confidence in visual setup not win probability), summary, reasoning, entry, stopLoss, takeProfit, invalidation, observations (array). If chart is ambiguous or setup weak, direction WAIT and use null for unreliable levels. Mention screenshot limitations. No guaranteed predictions."},{role:"user",content:[{type:"text",text:`Assess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.`},{type:"image_url",image_url:{url:`data:${mimeType};base64,${image}`,detail:"high"}}]} })});
+    const requestBody = {
+      model: "gpt-4o-mini",
+      temperature: 0.2,
+      max_tokens: 900,
+      response_format: { type: "json_object" },
+      messages: [
+        {
+          role: "system",
+          content: "You are a cautious technical chart analyst. Inspect only visible evidence; do not invent prices, symbol, timeframe or unseen data. Output JSON fields direction (BUY, SELL, WAIT), confidence (0-100, confidence in visual setup not win probability), summary, reasoning, entry, stopLoss, takeProfit, invalidation, observations (array). If chart is ambiguous or setup weak, direction WAIT and use null for unreliable levels. Mention screenshot limitations. No guaranteed predictions."
+        },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: `Assess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.` },
+            { type: "image_url", image_url: { url: `data:${mimeType};base64,${image}`, detail: "high" } }
+          ]
+        }
+      ]
+    };
+    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify(requestBody)
+    });
     if(!response.ok){const t=await response.text();console.error("Vision provider error",response.status,t.slice(0,500));return json({ok:false,error:response.status===429?"Vision AI rate limit reached. Try again later.":"Vision AI provider request failed. Check the Worker secret/provider configuration."},502);}
     const payload=await response.json(); const content=payload.choices?.[0]?.message?.content; if(!content)return json({ok:false,error:"Vision AI returned an empty result."},502);
     let analysis;try{analysis=JSON.parse(content);}catch{return json({ok:false,error:"Vision AI returned an unreadable analysis."},502);}
