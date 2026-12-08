@@ -752,10 +752,220 @@ function IndicatorSuite({candles,symbol}){
 
 
 function ScreenshotMarketAnalysis({ symbol, timeframe }) {
-  const [file, setFile] = useState(null), [preview, setPreview] = useState(''), [busy, setBusy] = useState(false), [result, setResult] = useState(null), [error, setError] = useState(''), [provider, setProvider] = useState('gemini');
-  const choose = e => { const f=e.target.files?.[0]; setError('');setResult(null); if(!f)return; if(!['image/png','image/jpeg','image/webp'].includes(f.type)){setError('Please choose a PNG, JPEG or WebP chart screenshot.');return;} if(f.size>8*1024*1024){setError('Image must be 8 MB or smaller.');return;} setFile(f);setPreview(URL.createObjectURL(f)); };
-  const analyze = async () => { if(!file||busy)return;setBusy(true);setError('');setResult(null);try{const [quoteRes,candleRes]=await Promise.all([fetch(`/api/market?symbol=${encodeURIComponent(symbol)}`),fetch(`/api/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(timeframe)}&outputsize=40`)]);const quoteJson=await quoteRes.json(),candleJson=await candleRes.json();if(!quoteRes.ok||!quoteJson.ok||!Number.isFinite(Number(quoteJson.price))||Number(quoteJson.price)<=0)throw new Error('Live quote unavailable or invalid. Screenshot AI stopped to avoid an unverified market cross-check.');if(!candleRes.ok||!candleJson.ok||!Array.isArray(candleJson.candles)||candleJson.candles.length<5)throw new Error('Recent market candles unavailable. Screenshot AI stopped because live context cannot be confirmed.');const liveContext={quote:Number(quoteJson.price),quoteSource:String(quoteJson.source||quoteJson.provider||'Market API'),quoteTimestamp:String(quoteJson.timestamp||new Date().toISOString()),quoteAgeMs:Number.isFinite(Number(quoteJson.ageMs))?Number(quoteJson.ageMs):(quoteJson.timestamp?Math.max(0,Date.now()-Date.parse(quoteJson.timestamp)):999999999),interval:timeframe,candleSource:String(candleJson.source||candleJson.provider||'Candle API'),candleTimestamp:String(candleJson.latestCandleAt||candleJson.timestamp||''),candles:candleJson.candles.slice(-40).map(c=>({time:c.time??c.datetime??c.timestamp,open:Number(c.open),high:Number(c.high),low:Number(c.low),close:Number(c.close)})).filter(c=>[c.open,c.high,c.low,c.close].every(Number.isFinite))};if(liveContext.candles.length<5)throw new Error('Returned candle data failed validation. Screenshot AI stopped.');const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result).split(',')[1]);r.onerror=reject;r.readAsDataURL(file);});const res=await fetch('/api/ai/screenshot-analysis',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({image:data,mimeType:file.type,symbol,timeframe,provider,liveContext})});const json=await res.json();if(!res.ok||!json.ok)throw new Error(json.error||'Screenshot analysis failed.');setResult({...json.analysis,liveCrossCheck:json.liveCrossCheck||liveContext,provider:json.provider});}catch(e){setError(e.message||'Unable to analyze screenshot. If Gemini keeps timing out, choose OpenAI only if its API key and billing/quota are configured; otherwise retry later.');}finally{setBusy(false);}};
-  return <div className="card" style={{marginTop:18}}><div className="card-heading"><h3>Screenshot Market Analysis</h3><span className="tag">Vision AI · Advisory only</span></div><p className="muted">Upload a clear chart screenshot from MT5, TradingView or another charting platform. AI will assess visible structure and return BUY, SELL or WAIT with reasoning. Prices and levels may be approximate if chart labels are unclear.</p><div style={{display:'flex',gap:12,alignItems:'center',flexWrap:'wrap'}}><input type="file" accept="image/png,image/jpeg,image/webp" onChange={choose}/><label>AI Provider <select value={provider} onChange={e=>{setProvider(e.target.value);setError('');setResult(null);}} style={{marginLeft:8}}><option value="gemini">Gemini Vision (default)</option><option value="openai">OpenAI Vision (optional)</option></select></label><span className="muted">Context: {symbol} · {timeframe}</span></div>{preview&&<img src={preview} alt="Selected chart screenshot" style={{display:'block',maxWidth:'100%',maxHeight:420,marginTop:14,borderRadius:8}}/>}<button className="btn btn-primary" style={{marginTop:14}} disabled={!file||busy} onClick={analyze}>{busy?'Analyzing chart…':'Analyze Screenshot'}</button>{error&&<div className="signal" style={{marginTop:12,borderColor:'#ef4444'}}>{error}</div>}{result&&<div style={{marginTop:16}}><div className="signal"><span>AI Direction</span><strong style={{color:result.direction==='BUY'?'#20d6a1':result.direction==='SELL'?'#ef4444':'#fbbf24'}}>{result.direction||'WAIT'} · {result.confidence||'—'}% confidence</strong></div><div className="signal"><span>Market read</span><strong>{result.summary||'—'}</strong></div><p>{result.reasoning}</p>{result.liveCrossCheck&&<div className="signal" style={{borderColor:'#20d6a1'}}><span>Live market cross-check</span><strong>{symbol} {Number(result.liveCrossCheck.quote).toPrecision(7)} · {result.liveCrossCheck.quoteSource||'Market API'} · quote age {Math.max(0,Math.round(Number(result.liveCrossCheck.quoteAgeMs||0)/1000))}s · {result.liveCrossCheck.candles?.length||0} recent candles</strong><div className="muted">AI was instructed to reconcile the chart screenshot with this quote and recent candle context. Visual price labels may still be ambiguous.</div></div>}<div className="signal"><span>Entry</span><strong>{result.entry||'Not reliably identifiable'}</strong></div><div className="signal"><span>Stop loss</span><strong>{result.stopLoss||'Not reliably identifiable'}</strong></div><div className="signal"><span>Take profit</span><strong>{result.takeProfit||'Not reliably identifiable'}</strong></div><div className="signal"><span>Invalidation</span><strong>{result.invalidation||'—'}</strong></div>{Array.isArray(result.observations)&&<ul>{result.observations.map((x,i)=><li key={i}>{x}</li>)}</ul>}<div className="muted" style={{marginTop:10}}>Screenshot plus live market-context assessment—not a verified forecast or guaranteed signal. Check quote freshness, broker spread and levels before acting. No orders are placed.</div></div>}</div>;
+  const [file, setFile] = useState(null);
+  const [preview, setPreview] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState('');
+  const [provider, setProvider] = useState('gemini');
+
+  useEffect(() => () => {
+    if (preview) URL.revokeObjectURL(preview);
+  }, [preview]);
+
+  const choose = event => {
+    const selected = event.target.files?.[0];
+    setError('');
+    setResult(null);
+    if (!selected) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(selected.type)) {
+      setFile(null);
+      setPreview('');
+      setError('Please choose a PNG, JPEG or WebP chart screenshot.');
+      event.target.value = '';
+      return;
+    }
+    if (selected.size > 8 * 1024 * 1024) {
+      setFile(null);
+      setPreview('');
+      setError('Image must be 8 MB or smaller.');
+      event.target.value = '';
+      return;
+    }
+    setFile(selected);
+    setPreview(URL.createObjectURL(selected));
+  };
+
+  const analyze = async () => {
+    if (!file || busy) return;
+    setBusy(true);
+    setError('');
+    setResult(null);
+
+    try {
+      // Screenshot analysis is deliberately blocked unless both a valid live
+      // quote and enough recent candles are available for cross-checking.
+      const [quoteResponse, candleResponse] = await Promise.all([
+        fetch(`/api/market?symbol=${encodeURIComponent(symbol)}`),
+        fetch(`/api/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(timeframe)}&outputsize=40`)
+      ]);
+      const [quoteJson, candleJson] = await Promise.all([
+        quoteResponse.json(), candleResponse.json()
+      ]);
+
+      const quote = Number(quoteJson?.price);
+      if (!quoteResponse.ok || !quoteJson?.ok || !Number.isFinite(quote) || quote <= 0) {
+        throw new Error('Live quote unavailable or invalid. Screenshot AI stopped to avoid an unverified market cross-check.');
+      }
+      if (!candleResponse.ok || !candleJson?.ok || !Array.isArray(candleJson.candles) || candleJson.candles.length < 5) {
+        throw new Error('Recent market candles unavailable. Screenshot AI stopped because live context cannot be confirmed.');
+      }
+
+      const quoteTimestamp = quoteJson.timestamp || null;
+      const parsedQuoteTime = quoteTimestamp ? Date.parse(quoteTimestamp) : NaN;
+      const reportedAge = Number(quoteJson.ageMs);
+      const quoteAgeMs = Number.isFinite(reportedAge) && reportedAge >= 0
+        ? reportedAge
+        : Number.isFinite(parsedQuoteTime)
+          ? Math.max(0, Date.now() - parsedQuoteTime)
+          : 999999999;
+
+      const liveCandles = candleJson.candles.slice(-40).map(candle => ({
+        time: candle.time ?? candle.datetime ?? candle.timestamp ?? null,
+        open: Number(candle.open),
+        high: Number(candle.high),
+        low: Number(candle.low),
+        close: Number(candle.close)
+      })).filter(candle =>
+        [candle.open, candle.high, candle.low, candle.close].every(Number.isFinite) &&
+        candle.open > 0 && candle.high > 0 && candle.low > 0 && candle.close > 0 &&
+        candle.high >= candle.low
+      );
+
+      if (liveCandles.length < 5) {
+        throw new Error('Returned candle data failed validation. Screenshot AI stopped.');
+      }
+
+      const liveContext = {
+        quote,
+        quoteSource: String(quoteJson.source || quoteJson.provider || 'Market API'),
+        quoteTimestamp: quoteTimestamp || '',
+        quoteAgeMs,
+        interval: timeframe,
+        candleSource: String(candleJson.source || candleJson.provider || 'Candle API'),
+        candleTimestamp: String(candleJson.latestCandleAt || candleJson.timestamp || ''),
+        candles: liveCandles
+      };
+
+      const imageData = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const dataUrl = String(reader.result || '');
+          const separator = dataUrl.indexOf(',');
+          if (separator < 0 || !dataUrl.slice(separator + 1)) {
+            reject(new Error('Unable to read the selected screenshot.'));
+            return;
+          }
+          resolve(dataUrl.slice(separator + 1));
+        };
+        reader.onerror = () => reject(new Error('Unable to read the selected screenshot.'));
+        reader.readAsDataURL(file);
+      });
+
+      const response = await fetch('/api/ai/screenshot-analysis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image: imageData,
+          mimeType: file.type,
+          symbol,
+          timeframe,
+          provider,
+          liveContext
+        })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || !payload.ok || !payload.analysis) {
+        throw new Error(payload.error || `Screenshot analysis failed (HTTP ${response.status}).`);
+      }
+
+      setResult({
+        ...payload.analysis,
+        liveCrossCheck: payload.liveCrossCheck || liveContext,
+        provider: payload.provider || provider
+      });
+    } catch (analysisError) {
+      setError(analysisError?.message ||
+        'Unable to analyze screenshot. If Gemini is temporarily unavailable, retry later or select OpenAI only when its API key and billing/quota are configured.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card" style={{ marginTop: 18 }}>
+      <div className="card-heading">
+        <h3>Screenshot Market Analysis</h3>
+        <span className="tag">Vision AI · Advisory only</span>
+      </div>
+      <p className="muted">
+        Upload a clear chart screenshot from MT5, TradingView or another charting platform.
+        AI assesses visible structure and returns BUY, SELL or WAIT with reasoning.
+        Prices and levels may be approximate if chart labels are unclear.
+      </p>
+      <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+        <input type="file" accept="image/png,image/jpeg,image/webp" onChange={choose} />
+        <label>
+          AI Provider
+          <select value={provider} onChange={event => {
+            setProvider(event.target.value);
+            setError('');
+            setResult(null);
+          }} style={{ marginLeft: 8 }}>
+            <option value="gemini">Gemini Vision (default)</option>
+            <option value="openai">OpenAI Vision (optional)</option>
+          </select>
+        </label>
+        <span className="muted">Context: {symbol} · {timeframe}</span>
+      </div>
+      {preview && (
+        <img src={preview} alt="Selected chart screenshot" style={{
+          display: 'block', maxWidth: '100%', maxHeight: 420, marginTop: 14, borderRadius: 8
+        }} />
+      )}
+      <button className="btn btn-primary" style={{ marginTop: 14 }} disabled={!file || busy} onClick={analyze}>
+        {busy ? 'Analyzing chart…' : 'Analyze Screenshot'}
+      </button>
+      {error && <div className="signal" style={{ marginTop: 12, borderColor: '#ef4444' }}>{error}</div>}
+      {result && (
+        <div style={{ marginTop: 16 }}>
+          <div className="signal">
+            <span>AI Direction</span>
+            <strong style={{ color: result.direction === 'BUY' ? '#20d6a1' : result.direction === 'SELL' ? '#ef4444' : '#fbbf24' }}>
+              {result.direction || 'WAIT'} · {result.confidence ?? '—'}% confidence
+            </strong>
+          </div>
+          <div className="signal"><span>Market read</span><strong>{result.summary || '—'}</strong></div>
+          <p>{result.reasoning || 'No additional reasoning was returned.'}</p>
+          {result.liveCrossCheck && (
+            <div className="signal" style={{ borderColor: '#20d6a1' }}>
+              <span>Live market cross-check</span>
+              <strong>
+                {symbol} {Number(result.liveCrossCheck.quote).toPrecision(7)} · {result.liveCrossCheck.quoteSource || 'Market API'} ·
+                {' '}quote age {Math.max(0, Math.round(Number(result.liveCrossCheck.quoteAgeMs || 0) / 1000))}s ·
+                {' '}{result.liveCrossCheck.candles?.length || 0} recent candles
+              </strong>
+              <div className="muted">
+                The AI was instructed to reconcile the screenshot with this quote and recent candle context.
+                Visual price labels may still be ambiguous.
+              </div>
+            </div>
+          )}
+          <div className="signal"><span>Entry</span><strong>{result.entry || 'Not reliably identifiable'}</strong></div>
+          <div className="signal"><span>Stop loss</span><strong>{result.stopLoss || 'Not reliably identifiable'}</strong></div>
+          <div className="signal"><span>Take profit</span><strong>{result.takeProfit || 'Not reliably identifiable'}</strong></div>
+          <div className="signal"><span>Invalidation</span><strong>{result.invalidation || '—'}</strong></div>
+          {Array.isArray(result.observations) && (
+            <ul>{result.observations.map((observation, index) => <li key={index}>{observation}</li>)}</ul>
+          )}
+          <div className="muted" style={{ marginTop: 10 }}>
+            Screenshot plus live market-context assessment—not a verified forecast or guaranteed signal.
+            Check quote freshness, broker spread and levels before acting. No orders are placed.
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function AIAnalysisPanel({ candles, symbol, timeframe }) {
