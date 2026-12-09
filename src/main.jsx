@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import JSZip from 'jszip';
 import { analyzeMarketIntelligence, buildMarketIntelligenceExplanation } from './market-intelligence.js';
 import { analyzeAdvancedMarket } from './advanced-market-analytics.js';
+import { detectMarketRegime, scanPriceVolumeDivergence, calculateATRPositionSize, estimateSlippage, classifyNewsCatalyst } from './step2-signal-risk.js';
 import { runHistoricalBacktest } from './backtesting.js';
 import { replayStrategy, calibrateConfidence } from './strategy-replay.js';
 import { splitWalkForward } from './execution-realism.js';
@@ -89,7 +90,7 @@ const navigation = [
   { name: 'Dashboard', icon: LayoutDashboard },
 { name: 'Historical Data', icon: BarChart3 },  { name: 'Market Analysis', icon: BarChart3 },
   { name: 'Market Intelligence', icon: Newspaper },
-  { name: 'Order Flow & Liquidity', icon: BarChart3 },
+  { name: 'Order Flow & Liquidity', icon: BarChart3 }, { name: 'Signal & Risk Upgrade', icon: ShieldCheck },
   { name: 'Market Watch & Alerts', icon: Bell },
   { name: 'Economic Calendar', icon: CalendarDays },
   { name: 'News & Sentiment', icon: Newspaper },
@@ -4421,6 +4422,39 @@ function OrderFlowLiquidityPage({ candles = [], selectedMarket, timeframe }) {
 }
 
 
+
+function Step2SignalRiskPage({ candles = [], selectedMarket, timeframe }) {
+  const regime = useMemo(() => detectMarketRegime(candles), [candles]);
+  const divergence = useMemo(() => scanPriceVolumeDivergence(candles), [candles]);
+  const atr = useMemo(() => {
+    const valid = candles.slice(-14).filter(c => Number.isFinite(Number(c.high)) && Number.isFinite(Number(c.low)) && Number.isFinite(Number(c.close)));
+    if (valid.length < 2) return null;
+    const tr = valid.map((c,i)=>Math.max(Number(c.high)-Number(c.low), i ? Math.abs(Number(c.high)-Number(valid[i-1].close)) : 0, i ? Math.abs(Number(c.low)-Number(valid[i-1].close)) : 0));
+    return tr.reduce((a,b)=>a+b,0)/tr.length;
+  }, [candles]);
+  const [equity,setEquity] = useState('10000');
+  const [riskPct,setRiskPct] = useState('1');
+  const [entry,setEntry] = useState('');
+  const [stop,setStop] = useState('');
+  const [pointValue,setPointValue] = useState('1');
+  const sizing = useMemo(()=>calculateATRPositionSize({equity,riskPct,entry,stop,atr,pointValue}),[equity,riskPct,entry,stop,atr,pointValue]);
+  const last = candles.at(-1) || {};
+  const price = Number(last.close ?? last.c);
+  const slippage = useMemo(()=>estimateSlippage({price,spread:last.spread??0,atr,orderSize:sizing.valid?sizing.size:0}),[price,last.spread,atr,sizing]);
+  const fmt = v => Number.isFinite(Number(v)) ? Number(v).toLocaleString(undefined,{maximumFractionDigits:5}) : '—';
+  return <>
+    <div className="welcome"><div><h1>Signal Confluence & Risk Upgrade</h1><div className="muted">{selectedMarket} · {timeframe} · Step 2 analytics and advisory controls</div></div><div className="demo-badge">● ANALYSIS ONLY</div></div>
+    <div className="dashboard-grid">
+      <div className="card"><div className="card-heading"><h3>Market regime</h3><span className="tag">RULE-BASED</span></div><div className="stat-value">{regime.regime}</div><div className="muted">Trend: {regime.trend} · Volatility: {regime.volatility} · Confidence proxy: {regime.confidence}%</div><p className="muted">{regime.note}</p></div>
+      <div className="card"><div className="card-heading"><h3>Price / volume divergence</h3><span className="tag">CANDLE PROXY</span></div><div className="stat-value">{divergence.signal}</div><div className="muted">Price change: {fmt(divergence.priceChange)} · Volume change: {fmt(divergence.volumeChange)}</div><p className="muted">{divergence.note}</p></div>
+      <div className="card"><div className="card-heading"><h3>ATR-based position sizing</h3><span className="tag">ESTIMATE</span></div><div className="form-grid"><div className="field"><label>Equity</label><input type="number" value={equity} onChange={e=>setEquity(e.target.value)}/></div><div className="field"><label>Risk %</label><input type="number" min="0.1" max="10" step="0.1" value={riskPct} onChange={e=>setRiskPct(e.target.value)}/></div><div className="field"><label>Entry price</label><input type="number" value={entry} onChange={e=>setEntry(e.target.value)} placeholder={fmt(price)}/></div><div className="field"><label>Stop price (optional if ATR available)</label><input type="number" value={stop} onChange={e=>setStop(e.target.value)}/></div><div className="field"><label>Point / contract value</label><input type="number" min="0.0001" value={pointValue} onChange={e=>setPointValue(e.target.value)}/></div></div><div className="stats-grid" style={{marginTop:12}}><div><div className="stat-label">ATR(14) proxy</div><div className="stat-value">{fmt(atr)}</div></div><div><div className="stat-label">Estimated size</div><div className="stat-value">{sizing.valid?fmt(sizing.size):'—'}</div></div><div><div className="stat-label">Risk cash</div><div className="stat-value">{sizing.valid?fmt(sizing.riskCash):'—'}</div></div></div><p className="muted">{sizing.valid?sizing.note:sizing.reason}</p></div>
+      <div className="card"><div className="card-heading"><h3>Slippage & catalyst diagnostics</h3><span className="tag">ESTIMATOR</span></div><div className="signal"><span>Estimated slippage</span><strong>{slippage.available?fmt(slippage.estimatedSlippageBps)+' bps':'—'}</strong></div><div className="muted">Spread: {fmt(slippage.spreadBps)} bps · Volatility: {fmt(slippage.volatilityBps)} bps</div><p className="muted">{slippage.note}</p><p className="muted">News catalyst NLP helper is available in the module for incoming headlines; this panel does not claim live news has been analyzed.</p></div>
+    </div>
+    <div className="card" style={{marginTop:16}}><h3>Operational safety</h3><p className="muted">This update adds analytical helpers and advisory sizing only. It does not enable automated/live execution, guarantee sub-second feed delivery, or create a broker-side risk rejection. Multi-timeframe alignment, historical expectancy, correlation alerts, MFE/MAE journaling, provider failover and webhook strategy evaluation are exposed as reusable module functions for integration with the corresponding data streams.</p></div>
+  </>;
+}
+
+
 function MarketWatchAlerts({ markets, selectedMarket, onSelectMarket }) {
   const [watchlist, setWatchlist] = useState([]);
   const [watchlistId, setWatchlistId] = useState(null);
@@ -6499,7 +6533,7 @@ function App() {
                 </tbody>
               </table></div>
             </div>
-          </> : activePage === 'Market Intelligence' ? <MarketIntelligencePage selectedMarket={selectedMarket} candles={candles} timeframe={period}/> : activePage === 'Order Flow & Liquidity' ? <OrderFlowLiquidityPage selectedMarket={selectedMarket} candles={candles} timeframe={period}/> : activePage === 'Historical Data' ? <HistoricalDataPage /> : activePage === 'Market Watch & Alerts' ? <MarketWatchAlerts markets={markets} selectedMarket={selectedMarket} onSelectMarket={symbol=>{setSelectedMarket(symbol);setActivePage('Market Analysis');}}/> : activePage === 'Economic Calendar' ? <EconomicCalendarPage selectedMarket={selectedMarket}/> : activePage === 'News & Sentiment' ? <NewsSentimentPage selectedMarket={selectedMarket}/> : activePage === 'Trade Planner' ? <TradePlannerPage selectedMarket={selectedMarket}/> : activePage === 'Market Analysis' ? <>
+          </> : activePage === 'Market Intelligence' ? <MarketIntelligencePage selectedMarket={selectedMarket} candles={candles} timeframe={period}/> : activePage === 'Order Flow & Liquidity' ? <OrderFlowLiquidityPage selectedMarket={selectedMarket} candles={candles} timeframe={period}/> : activePage === 'Signal & Risk Upgrade' ? <Step2SignalRiskPage selectedMarket={selectedMarket} candles={candles} timeframe={period}/> : activePage === 'Historical Data' ? <HistoricalDataPage /> : activePage === 'Market Watch & Alerts' ? <MarketWatchAlerts markets={markets} selectedMarket={selectedMarket} onSelectMarket={symbol=>{setSelectedMarket(symbol);setActivePage('Market Analysis');}}/> : activePage === 'Economic Calendar' ? <EconomicCalendarPage selectedMarket={selectedMarket}/> : activePage === 'News & Sentiment' ? <NewsSentimentPage selectedMarket={selectedMarket}/> : activePage === 'Trade Planner' ? <TradePlannerPage selectedMarket={selectedMarket}/> : activePage === 'Market Analysis' ? <>
             <div className="welcome"><div><h1>Market Analysis & Indicators</h1><div className="muted">Technical studies for the selected instrument and timeframe.</div></div><div className="demo-badge">● ANALYSIS ONLY</div></div>
             <div className="card"><div className="card-heading"><h3>{selectedMarket} · {period} chart</h3><span className="tag">Live candle updates {streamStatus==='CONNECTED'?'ON':'WAITING'}</span><div className="periods">{[['1min','1m'],['5min','5m'],['15min','15m'],['30min','30m'],['1h','1h'],['4h','4h']].map(([v,l])=><button key={v} className={`period-btn ${period===v?'active':''}`} onClick={()=>setPeriod(v)}>{l}</button>)}</div></div><div className="chart-wrap"><CandlestickChart candles={candles} loading={candleLoading} error={candleError} symbol={selectedMarket}/></div><div className="muted">{candles.length} historical candles. Indicator values are computed only when sufficient candle history exists.</div></div>
             <div className="card" style={{marginTop:18}}><div className="card-heading"><h3>TradingView Advanced Chart · {selectedMarket}</h3><span className="muted">External chart · Analysis only</span></div><TradingViewChart symbol={selectedMarket} timeframe={period}/></div>
