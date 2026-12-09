@@ -3,6 +3,7 @@ import CTraderReadOnlyPanel from "./CTraderReadOnlyPanel";import AuthGate from "
 import { createRoot } from 'react-dom/client';
 import JSZip from 'jszip';
 import { analyzeMarketIntelligence, buildMarketIntelligenceExplanation } from './market-intelligence.js';
+import { analyzeAdvancedMarket } from './advanced-market-analytics.js';
 import { runHistoricalBacktest } from './backtesting.js';
 import { replayStrategy, calibrateConfidence } from './strategy-replay.js';
 import { splitWalkForward } from './execution-realism.js';
@@ -88,6 +89,7 @@ const navigation = [
   { name: 'Dashboard', icon: LayoutDashboard },
 { name: 'Historical Data', icon: BarChart3 },  { name: 'Market Analysis', icon: BarChart3 },
   { name: 'Market Intelligence', icon: Newspaper },
+  { name: 'Order Flow & Liquidity', icon: BarChart3 },
   { name: 'Market Watch & Alerts', icon: Bell },
   { name: 'Economic Calendar', icon: CalendarDays },
   { name: 'News & Sentiment', icon: Newspaper },
@@ -4389,6 +4391,36 @@ function MarketIntelligencePanel({ candles, symbol, timeframe }) {
 
 
 
+function OrderFlowLiquidityPage({ candles = [], selectedMarket, timeframe }) {
+  const analysis = useMemo(() => analyzeAdvancedMarket(candles), [candles]);
+  const fmt = value => Number.isFinite(value) ? value.toLocaleString(undefined, { maximumFractionDigits: 5 }) : '—';
+  const status = item => item?.available ? 'CALCULATED' : 'DATA REQUIRED';
+  const rows = [
+    ['Cumulative Volume Delta', analysis.orderFlow.cvd.available ? fmt(analysis.orderFlow.cvd.value) : 'Unavailable', analysis.orderFlow.cvd.note],
+    ['Order Book Imbalance', analysis.orderFlow.obi.available ? `${(analysis.orderFlow.obi.imbalance*100).toFixed(1)}%` : 'Unavailable', analysis.orderFlow.obi.note || 'Requires live bid/ask depth snapshot.'],
+    ['Anchored VWAP', analysis.liquidity.avwap.available ? fmt(analysis.liquidity.avwap.value) : 'Unavailable', analysis.liquidity.avwap.note],
+    ['Volume Profile POC', analysis.liquidity.profile.available ? fmt(analysis.liquidity.profile.poc) : 'Unavailable', analysis.liquidity.profile.note],
+    ['Value Area High / Low', analysis.liquidity.profile.available ? `${fmt(analysis.liquidity.profile.vah)} / ${fmt(analysis.liquidity.profile.val)}` : 'Unavailable', 'Approximate candle-volume value area; not exchange-level profile.'],
+    ['Liquidity Heatmap', analysis.liquidity.heatmap.available ? `${analysis.liquidity.heatmap.bins.length} price bins` : 'Unavailable', analysis.liquidity.heatmap.note],
+    ['Iceberg Detection', 'Data required', analysis.orderFlow.iceberg.status],
+    ['Spoofing Detection', 'Data required', analysis.orderFlow.spoofing.status],
+    ['Open Interest + Price', 'Data required', analysis.derivatives.openInterest.status],
+    ['Funding Rates', 'Data required', analysis.derivatives.funding.status],
+    ['Basis Spread', 'Data required', analysis.derivatives.basis.status],
+    ['Options GEX / Vanna / Charm', 'Data required', analysis.derivatives.optionsGreeks.status],
+    ['Statistical Volume Anomalies', `${analysis.statistical.anomalies.events.length} flagged`, analysis.statistical.anomalies.note]
+  ];
+  return <>
+    <div className="welcome"><div><h1>Order Flow & Liquidity Intelligence</h1><div className="muted">Step 1 consolidated analytics · {selectedMarket} · {timeframe}</div></div><div className="demo-badge">● ANALYTICS ONLY</div></div>
+    <div className="card"><div className="card-heading"><h3>Live feature readiness</h3><span className="tag">{candles.length} loaded candles</span></div><p className="muted">Candle-derived indicators are shown as clearly marked proxies. Real order-book, exchange aggressor volume, derivatives and options data are not inferred or fabricated when their feeds are absent.</p>
+      <div className="stats-grid"><div><div className="stat-label">CVD proxy</div><div className="stat-value">{fmt(analysis.orderFlow.cvd.value)}</div><div className="muted">Candle direction × volume</div></div><div><div className="stat-label">Anchored VWAP</div><div className="stat-value">{fmt(analysis.liquidity.avwap.value)}</div><div className="muted">Loaded series start anchor</div></div><div><div className="stat-label">Volume POC proxy</div><div className="stat-value">{fmt(analysis.liquidity.profile.poc)}</div><div className="muted">Typical-price bin profile</div></div><div><div className="stat-label">Volume anomaly flags</div><div className="stat-value">{analysis.statistical.anomalies.events.length}</div><div className="muted">Heuristic scanner</div></div></div>
+    </div>
+    <div className="card" style={{marginTop:18}}><div className="card-heading"><h3>Step 1 capability report</h3><span className="muted">Calculated vs. source-data dependent</span></div><div className="table-wrap"><table><thead><tr><th>Feature</th><th>Result / Status</th><th>Source and limitation</th></tr></thead><tbody>{rows.map(([name,value,note])=><tr key={name}><td>{name}</td><td><span className="tag">{value}</span></td><td className="muted">{note}</td></tr>)}</tbody></table></div></div>
+    <div className="card" style={{marginTop:18}}><div className="card-heading"><h3>Recent volume anomaly scan</h3><span className="tag">HEURISTIC · NOT A TRADE SIGNAL</span></div><div className="table-wrap"><table><thead><tr><th>Bar</th><th>Time</th><th>Pattern</th><th>Volume Z-score</th><th>Price direction</th></tr></thead><tbody>{analysis.statistical.anomalies.events.slice(-30).reverse().map(e=><tr key={`${e.index}-${e.type}`}><td>{e.index}</td><td>{e.time ?? '—'}</td><td>{e.type}</td><td>{e.volumeZScore.toFixed(2)}</td><td>{e.priceDirection}</td></tr>)}{!analysis.statistical.anomalies.events.length&&<tr><td colSpan="5" className="empty">No volume anomaly flags in the loaded candle sample.</td></tr>}</tbody></table></div><p className="muted">Iceberg and spoof detection need granular order-book event history. Funding, OI, basis and options Greeks need relevant market-specific feeds. This release reports these as data-required instead of simulating them.</p></div>
+  </>;
+}
+
+
 function MarketWatchAlerts({ markets, selectedMarket, onSelectMarket }) {
   const [watchlist, setWatchlist] = useState([]);
   const [watchlistId, setWatchlistId] = useState(null);
@@ -6467,7 +6499,7 @@ function App() {
                 </tbody>
               </table></div>
             </div>
-          </> : activePage === 'Market Intelligence' ? <MarketIntelligencePage selectedMarket={selectedMarket} candles={candles} timeframe={period}/> : activePage === 'Historical Data' ? <HistoricalDataPage /> : activePage === 'Market Watch & Alerts' ? <MarketWatchAlerts markets={markets} selectedMarket={selectedMarket} onSelectMarket={symbol=>{setSelectedMarket(symbol);setActivePage('Market Analysis');}}/> : activePage === 'Economic Calendar' ? <EconomicCalendarPage selectedMarket={selectedMarket}/> : activePage === 'News & Sentiment' ? <NewsSentimentPage selectedMarket={selectedMarket}/> : activePage === 'Trade Planner' ? <TradePlannerPage selectedMarket={selectedMarket}/> : activePage === 'Market Analysis' ? <>
+          </> : activePage === 'Market Intelligence' ? <MarketIntelligencePage selectedMarket={selectedMarket} candles={candles} timeframe={period}/> : activePage === 'Order Flow & Liquidity' ? <OrderFlowLiquidityPage selectedMarket={selectedMarket} candles={candles} timeframe={period}/> : activePage === 'Historical Data' ? <HistoricalDataPage /> : activePage === 'Market Watch & Alerts' ? <MarketWatchAlerts markets={markets} selectedMarket={selectedMarket} onSelectMarket={symbol=>{setSelectedMarket(symbol);setActivePage('Market Analysis');}}/> : activePage === 'Economic Calendar' ? <EconomicCalendarPage selectedMarket={selectedMarket}/> : activePage === 'News & Sentiment' ? <NewsSentimentPage selectedMarket={selectedMarket}/> : activePage === 'Trade Planner' ? <TradePlannerPage selectedMarket={selectedMarket}/> : activePage === 'Market Analysis' ? <>
             <div className="welcome"><div><h1>Market Analysis & Indicators</h1><div className="muted">Technical studies for the selected instrument and timeframe.</div></div><div className="demo-badge">● ANALYSIS ONLY</div></div>
             <div className="card"><div className="card-heading"><h3>{selectedMarket} · {period} chart</h3><span className="tag">Live candle updates {streamStatus==='CONNECTED'?'ON':'WAITING'}</span><div className="periods">{[['1min','1m'],['5min','5m'],['15min','15m'],['30min','30m'],['1h','1h'],['4h','4h']].map(([v,l])=><button key={v} className={`period-btn ${period===v?'active':''}`} onClick={()=>setPeriod(v)}>{l}</button>)}</div></div><div className="chart-wrap"><CandlestickChart candles={candles} loading={candleLoading} error={candleError} symbol={selectedMarket}/></div><div className="muted">{candles.length} historical candles. Indicator values are computed only when sufficient candle history exists.</div></div>
             <div className="card" style={{marginTop:18}}><div className="card-heading"><h3>TradingView Advanced Chart · {selectedMarket}</h3><span className="muted">External chart · Analysis only</span></div><TradingViewChart symbol={selectedMarket} timeframe={period}/></div>
