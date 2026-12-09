@@ -1,0 +1,11 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { detectMarketRegime, scoreMTFAlignment, historicalExpectancy, scanPriceVolumeDivergence, classifyNewsCatalyst, crossAssetCorrelationAlert, calculateATRPositionSize, estimateSlippage, portfolioCorrelationGuard, calculateMfeMae, chooseHealthyProvider, evaluateNoCodeStrategy, buildWebhookPayload } from '../src/step2-signal-risk.js';
+const candles = Array.from({length:40},(_,i)=>({open:100+i,high:102+i,low:99+i,close:101+i,volume:100-i}));
+test('regime and divergence return structured result',()=>{assert.ok(detectMarketRegime(candles).regime);assert.equal(scanPriceVolumeDivergence(candles).available,true);});
+test('MTF alignment counts supplied frames',()=>{const r=scoreMTFAlignment({M5:candles,M15:candles,H1:candles});assert.equal(r.direction,'BUY');assert.equal(r.alignmentPct,100);});
+test('expectancy computes win rate and mean R',()=>{const r=historicalExpectancy([{rMultiple:2},{rMultiple:-1},{rMultiple:1}]);assert.equal(r.winRatePct,66.66666666666666);assert.equal(r.expectancyR,2/3);});
+test('news tags catalysts and correlation finds strong pair',()=>{assert.ok(classifyNewsCatalyst('Fed interest rate decision CPI').categories.length>=2);assert.equal(crossAssetCorrelationAlert({A:[1,2,3,4,5],B:[2,4,6,8,10]}).alerts.length,1);});
+test('ATR sizing and slippage estimate validate inputs',()=>{assert.equal(calculateATRPositionSize({equity:10000,riskPct:1,entry:100,atr:2}).valid,true);assert.equal(estimateSlippage({price:100,atr:1}).available,true);});
+test('correlation guard blocks breach and MFE MAE measures path',()=>{assert.equal(portfolioCorrelationGuard({correlations:[{correlation:.9}]}).allowed,false);assert.equal(calculateMfeMae({entry:100,prices:[98,105,101]}).mfe,5);});
+test('provider failover, no-code rules and webhook payload are safe defaults',()=>{const p=chooseHealthyProvider([{name:'backup',healthy:true,lastUpdateMs:Date.now()}],'primary');assert.equal(p.provider,'backup');assert.equal(p.failover,true);assert.equal(evaluateNoCodeStrategy({rules:[{field:'rsi',operator:'<',value:30}],context:{rsi:20,action:'ALERT'}}).triggered,true);assert.equal(buildWebhookPayload({symbol:'EURUSD'}).execution,'DISABLED_BY_DEFAULT');});
