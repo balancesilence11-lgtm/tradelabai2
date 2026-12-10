@@ -1524,8 +1524,10 @@ async function handleMT5ExecutionUserRoute(request, env, user, url) {
     } catch (error) {
       return json({ ok: false, code: error.code || "ORDER_INVALID", error: error.message || "Invalid order." }, error.status || 422);
     }
-    if (intent.symbol !== "US30" || intent.orderType !== "MARKET") {
-      return json({ ok: false, error: "The initial MT5 demo bridge accepts MARKET orders for US30 only." }, 422);
+    const configuredSymbols = String(env.MT5_EXECUTION_SYMBOLS || "US30")
+      .split(",").map(value => value.trim().toUpperCase()).filter(Boolean);
+    if (!configuredSymbols.includes(intent.symbol) || intent.orderType !== "MARKET") {
+      return json({ ok: false, error: `MT5 demo execution accepts MARKET orders only for configured symbols: ${configuredSymbols.join(", ") || "none"}.` }, 422);
     }
     if (intent.quantity > 0.1) return json({ ok: false, error: "Initial MT5 demo bridge volume is capped at 0.10 lots." }, 422);
     if (!intent.stopLoss || !intent.takeProfit) {
