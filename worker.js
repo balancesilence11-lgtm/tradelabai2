@@ -1644,14 +1644,20 @@ const result = await marketGetPrice(
 providerSymbol,
 env
 );
+      const providerTimestampMs = Number(result.providerTimestamp) > 0
+        ? Number(result.providerTimestamp) * 1000
+        : Date.now();
+      const quoteAgeMs = Math.max(0, Date.now() - providerTimestampMs);
       return json({
         ok: true,
         symbol,
         providerSymbol,
-        price: result.price,
+        price: Number(result.price),
         status: "LIVE",
         source: result.source,
-        timestamp: new Date().toISOString()
+        timestamp: new Date(providerTimestampMs).toISOString(),
+        ageMs: quoteAgeMs,
+        timestampSource: Number(result.providerTimestamp) > 0 ? "provider" : "worker_received"
       });
 
     } catch (error) {
@@ -4675,8 +4681,8 @@ if (!provider.enabled) continue;
 }
 throw new Error(
 errors.length
-? "All configured live price providers failed"
-: "No market data provider is configured"
+? `All configured live price providers failed (${errors.map(item => `${item.provider}: ${item.message}`).join("; ")})`
+: "No market data provider is configured. Add a valid Twelve Data or Finnhub API key in Cloudflare Worker secrets."
 );
 }
 
