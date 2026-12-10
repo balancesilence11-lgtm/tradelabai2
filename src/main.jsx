@@ -891,7 +891,10 @@ function ScreenshotMarketAnalysis({ symbol, timeframe }) {
       setResult({
         ...payload.analysis,
         liveCrossCheck: payload.liveCrossCheck || liveContext,
-        provider: payload.provider || provider
+        provider: payload.provider || provider,
+        fallbackFrom: payload.fallbackFrom || null,
+        fallbackReason: payload.fallbackReason || null,
+        model: payload.model || null
       });
     } catch (analysisError) {
       setError(analysisError?.message ||
@@ -938,6 +941,13 @@ function ScreenshotMarketAnalysis({ symbol, timeframe }) {
       {error && <div className="signal" style={{ marginTop: 12, borderColor: '#ef4444' }}>{error}</div>}
       {result && (
         <div style={{ marginTop: 16 }}>
+          {result.fallbackFrom && (
+            <div className="signal" style={{ borderColor: '#fbbf24' }}>
+              <span>Provider failover</span>
+              <strong>{result.fallbackFrom} failed temporarily; analysis completed with {result.provider || 'fallback provider'} ({result.model || 'model unavailable'}).</strong>
+              <div className="muted">{result.fallbackReason || 'Fallback provider was used after a temporary upstream error.'}</div>
+            </div>
+          )}
           <div className="signal">
             <span>AI Direction</span>
             <strong style={{ color: result.direction === 'BUY' ? '#20d6a1' : result.direction === 'SELL' ? '#ef4444' : '#fbbf24' }}>
@@ -968,7 +978,7 @@ function ScreenshotMarketAnalysis({ symbol, timeframe }) {
             <ul>{result.observations.map((observation, index) => <li key={index}>{observation}</li>)}</ul>
           )}
           <div className="muted" style={{ marginTop: 10 }}>
-            Screenshot plus live market-context assessment—not a verified forecast or guaranteed signal.
+            Provider: {result.provider || provider}{result.model ? ` · Model: ${result.model}` : ''}. Screenshot plus live market-context assessment—not a verified forecast or guaranteed signal.
             Check quote freshness, broker spread and levels before acting. No orders are placed.
           </div>
         </div>
