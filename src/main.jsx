@@ -805,12 +805,16 @@ function ScreenshotMarketAnalysis({ symbol, timeframe }) {
         fetch(`/api/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(timeframe)}&outputsize=40`)
       ]);
       const [quoteJson, candleJson] = await Promise.all([
-        quoteResponse.json(), candleResponse.json()
+        quoteResponse.json().catch(() => ({})),
+        candleResponse.json().catch(() => ({}))
       ]);
 
       const quote = Number(quoteJson?.price);
       if (!quoteResponse.ok || !quoteJson?.ok || !Number.isFinite(quote) || quote <= 0) {
-        throw new Error('Live quote unavailable or invalid. Screenshot AI stopped to avoid an unverified market cross-check.');
+        const providerReason = String(quoteJson?.error || quoteJson?.message || '').trim();
+        const providerName = String(quoteJson?.source || quoteJson?.provider || 'configured market provider').trim();
+        const httpStatus = `HTTP ${quoteResponse.status}`;
+        throw new Error(`Live quote check failed (${httpStatus}${providerName ? ` · ${providerName}` : ''}). ${providerReason || 'No valid positive price was returned.'} Screenshot AI stopped to avoid an unverified market cross-check.`);
       }
       if (!candleResponse.ok || !candleJson?.ok || !Array.isArray(candleJson.candles) || candleJson.candles.length < 5) {
         throw new Error('Recent market candles unavailable. Screenshot AI stopped because live context cannot be confirmed.');
