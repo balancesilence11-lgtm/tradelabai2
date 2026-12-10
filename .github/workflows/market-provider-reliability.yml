@@ -1,0 +1,91 @@
+name: TradeLab AI Market Provider Reliability
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */4 * * *"
+
+jobs:
+  live-provider-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check live prices and historical candles across configured symbols
+        env:
+          BASE_URL: ${{ vars.TRADELAB_BASE_URL || 'https://tradelabai2.balancesilence11.workers.dev' }}
+        run: |
+          node <<'NODE'
+          const symbols = [
+            "EURUSD","GBPUSD","USDJPY","USDCHF","USDCAD","AUDUSD","NZDUSD",
+            "EURGBP","EURJPY","GBPJPY","AUDJPY","EURAUD","GBPAUD","XAUUSD","BTCUSD","US30"
+          ];
+          const failures = [];
+          const results = [];
+          const timeout = 15000;
+
+          async function request(path) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeout);
+            try {
+              const response = await fetch(`${process.env.BASE_URL}${path}`, {
+                signal: controller.signal,
+                headers: { "Accept": "application/json" }
+              });
+              const text = await response.text();
+              let body;
+              try { body = JSON.parse(text); }
+              catch { throw new Error(`HTTP ${response.status}: non-JSON response`); }
+              return { response, body };
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+
+          for (const symbol of symbols) {
+            for (const endpoint of ["market", "candles"]) {
+              const path = endpoint === "market"
+                ? `/api/market?symbol=${encodeURIComponent(symbol)}`
+                : `/api/candles?symbol=${encodeURIComponent(symbol)}&interval=5min&outputsize=20`;
+              try {
+                const { response, body } = await request(path);
+                if (!response.ok || body?.ok !== true) {
+                  throw new Error(`HTTP ${response.status}; status=${body?.status || "missing"}; ${body?.error || "no detail"}`);
+                }
+                if (!body.source) throw new Error("response is missing provider/source metadata");
+                if (endpoint === "market") {
+                  if (!Number.isFinite(Number(body.price)) || Number(body.price) <= 0) {
+                    throw new Error("price is missing, non-numeric, or non-positive");
+                  }
+                  if (!body.timestamp || Number.isNaN(Date.parse(body.timestamp))) {
+                    throw new Error("quote timestamp is missing or invalid");
+                  }
+                } else {
+                  if (!Array.isArray(body.candles) || body.candles.length < 1) {
+                    throw new Error("candle array is missing or empty");
+                  }
+                  let previous = -Infinity;
+                  for (const [i, c] of body.candles.entries()) {
+                    const o = Number(c.open), h = Number(c.high), l = Number(c.low), cl = Number(c.close);
+                    const t = Date.parse(c.time);
+                    if (![o,h,l,cl].every(Number.isFinite) || h < Math.max(o,cl,l) || l > Math.min(o,cl,h)) {
+                      throw new Error(`candle ${i} has invalid OHLC values`);
+                    }
+                    if (!Number.isFinite(t) || t <= previous) throw new Error(`candle ${i} timestamp is invalid or out of order`);
+                    previous = t;
+                  }
+                }
+                results.push(`${symbol} ${endpoint}: PASS (${body.source})`);
+              } catch (e) {
+                failures.push(`${symbol} ${endpoint}: ${e.message}`);
+              }
+            }
+          }
+
+          console.log("=== Market provider audit ===");
+          console.log(results.join("\n"));
+          console.log(`Passed checks: ${results.length}; failed checks: ${failures.length}`);
+          if (failures.length) {
+            console.error("\nFailures:\n" + failures.join("\n"));
+            process.exit(1);
+          }
+          NODE
