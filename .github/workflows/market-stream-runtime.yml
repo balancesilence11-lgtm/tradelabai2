@@ -1,0 +1,57 @@
+name: Market Stream Runtime Audit
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  market-stream-runtime:
+    name: Verify production market-stream runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Worker health endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_URL="https://tradelabai2.balancesilence11.workers.dev"
+          echo "Checking ${BASE_URL}/api/health"
+          curl --fail --silent --show-error --max-time 20 \
+            "${BASE_URL}/api/health" \
+            -o health.json
+          cat health.json
+          node -e 'const d=require("./health.json"); if (!d || d.status === "error" || d.ok === false) process.exit(1);'
+
+      - name: Check market stream endpoint responds
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_URL="https://tradelabai2.balancesilence11.workers.dev"
+          STREAM_URL="${BASE_URL}/api/market/stream?symbols=EURUSD"
+          echo "Checking stream endpoint response headers: ${STREAM_URL}"
+          curl --silent --show-error --max-time 25 \
+            --dump-header stream-headers.txt \
+            --output stream-response.txt \
+            "${STREAM_URL}" || {
+              echo "Stream endpoint request failed."
+              cat stream-headers.txt || true
+              cat stream-response.txt || true
+              exit 1
+            }
+          cat stream-headers.txt
+          cat stream-response.txt
+          if ! grep -Eiq '^HTTP/[0-9.]+ 2[0-9][0-9]' stream-headers.txt; then
+            echo "Stream endpoint did not return a successful HTTP status."
+            exit 1
+          fi
+
+      - name: Report runtime audit limits
+        if: always()
+        run: |
+          echo "This workflow checks production endpoint availability and HTTP response."
+          echo "It does not prove WebSocket subscription, quote ticks, freshness, or provider failover."
+          echo "Those require inspecting the live dashboard and stream telemetry."
