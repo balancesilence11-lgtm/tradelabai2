@@ -1,0 +1,59 @@
+name: TradeLab AI Production Runtime Smoke Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BASE_URL: https://tradelabai2.balancesilence11.workers.dev
+
+    steps:
+      - name: Check deployed frontend responds
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -L -o /tmp/home.html -w '%{http_code}' --max-time 25 "$BASE_URL/")
+          test "$code" = "200"
+          grep -Eqi '<html|<!doctype html' /tmp/home.html
+          echo "Frontend returned HTTP $code and HTML content."
+
+      - name: Check Worker health endpoint
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o /tmp/health.json -w '%{http_code}' --max-time 20 "$BASE_URL/api/health")
+          test "$code" = "200"
+          node -e 'const fs=require("fs"); const x=JSON.parse(fs.readFileSync("/tmp/health.json","utf8")); if(x.ok!==true || x.status!=="healthy") process.exit(1); console.log("Worker health:",x.status,"service:",x.service,"timestamp:",x.timestamp);'
+
+      - name: Check API rejects unknown market symbols safely
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o /tmp/invalid-symbol.json -w '%{http_code}' --max-time 20 "$BASE_URL/api/market?symbol=SMOKE_INVALID_SYMBOL")
+          test "$code" = "400"
+          node -e 'const fs=require("fs"); const x=JSON.parse(fs.readFileSync("/tmp/invalid-symbol.json","utf8")); if(x.ok!==false || !x.error) process.exit(1); console.log("Invalid symbol safely rejected:",x.error);'
+
+      - name: Probe US30 market endpoint and report data freshness
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o /tmp/us30.json -w '%{http_code}' --max-time 25 "$BASE_URL/api/market?symbol=US30")
+          case "$code" in
+            200)
+              node -e 'const fs=require("fs"); const x=JSON.parse(fs.readFileSync("/tmp/us30.json","utf8")); if(x.ok===false) process.exit(1); console.log("US30 market endpoint responded successfully:",JSON.stringify(x));'
+              ;;
+            503)
+              node -e 'const fs=require("fs"); const x=JSON.parse(fs.readFileSync("/tmp/us30.json","utf8")); console.log("Worker is responding; US30 feed reports unavailable/stale data:",x.error||x.status||JSON.stringify(x));'
+              ;;
+            *)
+              echo "Unexpected US30 endpoint HTTP status: $code"
+              cat /tmp/us30.json
+              exit 1
+              ;;
+          esac
+
+      - name: Runtime smoke test summary
+        if: success()
+        run: echo "PASS - frontend, Worker health, invalid-symbol handling, and US30 endpoint probe completed. A US30 HTTP 503 is reported as stale/unavailable feed, not a Worker outage."
