@@ -1921,7 +1921,9 @@ async function handleAIScreenshotAnalysis(request, env, user) {
   const timeframeMs=({"1min":60000,"1m":60000,"5min":300000,"5m":300000,"15min":900000,"15m":900000,"30min":1800000,"30m":1800000,"1h":3600000,"4h":14400000,"1day":86400000,"1d":86400000})[timeframe]||3600000;
   const candleAgeMs=Number.isFinite(candleTimestamp)?Math.max(0,Date.now()-candleTimestamp):999999999;
   const candleFresh=candleAgeMs<=Math.max(timeframeMs*2,120000);
-  const provider=String(body.provider||"gemini").toLowerCase()==="openai"?"openai":"gemini";
+  let provider=String(body.provider||"gemini").toLowerCase()==="openai"?"openai":"gemini";
+  let fallbackFrom=null;
+  let fallbackReason=null;
   const systemPrompt="You are a cautious technical chart analyst. Inspect only visible evidence; do not invent prices, symbol, timeframe or unseen data. Output JSON fields direction (BUY, SELL, WAIT), confidence (0-100, confidence in visual setup not win probability), summary, reasoning, entry, stopLoss, takeProfit, invalidation, observations (array). If chart is ambiguous or setup weak, direction WAIT and use null for unreliable levels. Mention screenshot limitations. No guaranteed predictions.";
   try {
     let response, model;
@@ -1934,6 +1936,20 @@ async function handleAIScreenshotAnalysis(request, env, user) {
       if(!env.OPENAI_API_KEY)return json({ok:false,error:"OpenAI is selected but not configured. Add the OPENAI_API_KEY Worker secret, or switch provider to Gemini."},503);
       model=env.OPENAI_VISION_MODEL||"gpt-4o-mini";
       response=await screenshotVisionFetch("https://api.openai.com/v1/chat/completions",{method:"POST",headers:{Authorization:`Bearer ${env.OPENAI_API_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({model,temperature:0.2,max_tokens:900,response_format:{type:"json_object"},messages:[{role:"system",content:systemPrompt},{role:"user",content:[{type:"text",text:`Assess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.\n\nLIVE MARKET CONTEXT: ${JSON.stringify({quote:contextQuote,quoteSource:String(liveContext.quoteSource||"Market API").slice(0,80),quoteTimestamp:String(liveContext.quoteTimestamp||"").slice(0,40),quoteAgeMs:Number(liveContext.quoteAgeMs||0),interval:timeframe,candleSource:String(liveContext.candleSource||"Candle API").slice(0,80),candleTimestamp:String(liveContext.candleTimestamp||"").slice(0,40),candles:contextCandles})}. Compare the screenshot visible price and structure with this current quote and recent candles. Return liveCrossCheck status (ALIGNED, CONFLICT, or UNVERIFIABLE), livePrice, quoteAgeMs, and note. If screenshot price is unreadable or visual direction conflicts with candle context, set direction WAIT. Never call quote real-time if quoteAgeMs exceeds 30 seconds.`},{type:"image_url",image_url:{url:`data:${mimeType};base64,${image}`,detail:"high"}}]}]})},"OpenAI",model);
+    }
+    // Optional provider failover: only when explicitly enabled, only for temporary
+    // Gemini service failures, and only when an OpenAI secret is configured.
+    // No fallback is attempted for bad keys, invalid requests, or model errors.
+    if(provider==="gemini" && [408,429,500,502,503,504,524].includes(response.status) &&
+       String(env.SCREENSHOT_AI_OPENAI_FALLBACK||"").toLowerCase()==="true" && env.OPENAI_API_KEY){
+      const geminiStatus=response.status;
+      const fallbackModel=env.OPENAI_VISION_MODEL||"gpt-4o-mini";
+      fallbackFrom="Gemini";
+      fallbackReason=`Gemini HTTP ${geminiStatus} temporary provider failure`;
+      console.warn("Screenshot AI provider fallback",JSON.stringify({from:"Gemini",to:"OpenAI",status:geminiStatus,model:fallbackModel}));
+      provider="openai";
+      model=fallbackModel;
+      response=await screenshotVisionFetch("https://api.openai.com/v1/chat/completions",{method:"POST",headers:{Authorization:`Bearer ${env.OPENAI_API_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({model,temperature:0.2,max_tokens:900,response_format:{type:"json_object"},messages:[{role:"system",content:systemPrompt},{role:"user",content:[{type:"text",text:`Assess this trading chart screenshot. User-selected symbol ${symbol}, timeframe ${timeframe}. Provide a cautious directional assessment, visible structure/confluence and approximate trade levels only if legible. Otherwise WAIT.\n\nLIVE MARKET CONTEXT: ${JSON.stringify({quote:contextQuote,quoteSource:String(liveContext.quoteSource||"Market API").slice(0,80),quoteTimestamp:String(liveContext.quoteTimestamp||"").slice(0,40),quoteAgeMs:Number(liveContext.quoteAgeMs||0),interval:timeframe,candleSource:String(liveContext.candleSource||"Candle API").slice(0,80),candleTimestamp:String(liveContext.candleTimestamp||"").slice(0,40),candles:contextCandles})}. Compare screenshot visible price and structure with current quote and recent candles. Return liveCrossCheck status (ALIGNED, CONFLICT, or UNVERIFIABLE), livePrice, quoteAgeMs, and note. If screenshot price is unreadable or direction conflicts with candle context, set direction WAIT. Never call quote real-time if quoteAgeMs exceeds 30 seconds.`},{type:"image_url",image_url:{url:`data:${mimeType};base64,${image}`,detail:"high"}}]}]})},"OpenAI",model);
     }
     if(!response.ok){
       const raw=await response.text();
@@ -1961,7 +1977,7 @@ async function handleAIScreenshotAnalysis(request, env, user) {
       analysis.direction="WAIT";analysis.confidence=Math.min(analysis.confidence,35);
       analysis.summary=`Market cross-check is ${effectiveQuoteAgeMs>30000?"stale quote":!candleFresh?"stale candle data":crossCheckStatus.toLowerCase()}; WAIT until reliable context is available. `+String(analysis.summary||"");
     }
-    return json({ok:true,analysis,liveCrossCheck,provider,model,advisoryOnly:true});
+    return json({ok:true,analysis,liveCrossCheck,provider,model,fallbackFrom,fallbackReason,advisoryOnly:true});
   }catch(error){const diagnostic=error?.diagnostic||{provider,model,category:error?.name==="AbortError"?"timeout":"request_error",message:String(error?.message||error).slice(0,300)};console.error("Screenshot AI analysis diagnostic",JSON.stringify(diagnostic));return json({ok:false,error:String(error.message||"Screenshot Vision request failed after retry."),diagnostic},Number(error.status)||504);}
 }
 
