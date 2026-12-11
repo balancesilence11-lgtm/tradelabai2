@@ -1560,7 +1560,7 @@ async function handleMT5ExecutionUserRoute(request, env, user, url) {
   }
   if (request.method === "GET") {
     const limit = Math.max(1, Math.min(50, Number(url.searchParams.get("limit") || 20)));
-    const result = await env.DB.prepare(`SELECT id, symbol, side, order_type AS orderType, volume, stop_loss AS stopLoss, take_profit AS takeProfit, client_order_id AS clientOrderId, status, broker_order_id AS brokerOrderId, broker_retcode AS brokerRetcode, created_at AS createdAt, updated_at AS updatedAt FROM mt5_execution_commands WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`).bind(user.id, limit).all();
+    const result = await env.DB.prepare(`SELECT id, symbol, side, order_type AS orderType, volume, stop_loss AS stopLoss, take_profit AS takeProfit, client_order_id AS clientOrderId, environment, account_login AS accountLogin, status, broker_order_id AS brokerOrderId, broker_retcode AS brokerRetcode, terminal_message AS terminalMessage, claimed_at AS claimedAt, acknowledged_at AS acknowledgedAt, created_at AS createdAt, updated_at AS updatedAt FROM mt5_execution_commands WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`).bind(user.id, limit).all();
     return json({ ok: true, commands: result.results || [] });
   }
   return json({ ok: false, error: "Method not allowed." }, 405, { Allow: "GET, POST" });
