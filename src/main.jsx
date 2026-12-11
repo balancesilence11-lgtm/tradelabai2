@@ -3746,6 +3746,7 @@ function BrokerConnectionsPage() {
 }
 
 function MT5ExecutionPage() {
+  const [environment,setEnvironment]=useState('demo');
   const [side,setSide]=useState('BUY');
   const [volume,setVolume]=useState('0.01');
   const [stopLoss,setStopLoss]=useState('');
@@ -3770,10 +3771,10 @@ function MT5ExecutionPage() {
     const lots=Number(volume),sl=Number(stopLoss),tp=Number(takeProfit);
     if(!Number.isFinite(lots)||lots<=0||lots>0.10){setError('Volume must be greater than zero and no more than 0.10 lots.');return;}
     if(!Number.isFinite(sl)||sl<=0||!Number.isFinite(tp)||tp<=0){setError('Enter valid positive stop-loss and take-profit prices.');return;}
-    if(!window.confirm(`Queue a ${side} MARKET order for US30, ${lots.toFixed(2)} lots, on the configured MT5 DEMO account? This may place a real broker order on that demo account.`)) return;
+    if(!window.confirm(`Queue a ${side} MARKET order for US30, ${lots.toFixed(2)} lots, on the configured MT5 ${environment.toUpperCase()} account? ${environment==='live'?'THIS IS A REAL-MONEY ORDER. Confirm the account, symbol, volume, SL and TP before continuing.':'This may place a broker order on the demo account.'}`)) return;
     setSubmitting(true);
     try {
-      const r=await fetch('/api/mt5/execution/commands',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol:'US30',side,orderType:'MARKET',quantity:lots,stopLoss:sl,takeProfit:tp,clientOrderId:(globalThis.crypto?.randomUUID?.()||`tl-${Date.now()}-${Math.random().toString(16).slice(2)}`)})});
+      const r=await fetch('/api/mt5/execution/commands',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({environment,symbol:'US30',side,orderType:'MARKET',quantity:lots,stopLoss:sl,takeProfit:tp,clientOrderId:(globalThis.crypto?.randomUUID?.()||`tl-${Date.now()}-${Math.random().toString(16).slice(2)}`)})});
       const d=await r.json();
       if(!r.ok||d.ok===false) throw new Error(d.error||'Order could not be queued.');
       setNotice(`Command ${d.commandId} queued. It is not accepted until MT5 reports a broker acknowledgement.`);
@@ -3783,16 +3784,17 @@ function MT5ExecutionPage() {
   };
   const statusColor=s=>s==='ACCEPTED'?'#21d6a0':s==='REJECTED'||s==='EXPIRED'?'#fb7185':s==='SUBMISSION_UNKNOWN'?'#fbbf24':'#9ca3af';
   return <>
-    <div className="welcome"><div><h1>MT5 Demo Execution</h1><div className="muted">Controlled US30 market-order bridge · broker acknowledgement and audit history.</div></div><div className="demo-badge">● DEMO ONLY · MAX 0.10 LOTS</div></div>
-    <div className="card" style={{borderColor:'#8a6727',marginBottom:18}}><strong>Execution safety notice</strong><p className="muted" style={{lineHeight:1.65,marginBottom:0}}>Orders are sent to the configured MT5 account only when both the Worker demo-execution flag and the EA's EnableDemoExecution input are enabled. The EA must be attached to the configured DEMO account. Initial scope is US30 MARKET orders only, maximum 0.10 lots, with mandatory stop-loss and take-profit. Never enable this bridge on a real-money account.</p></div>
-    <div className="card" style={{marginBottom:18}}><div className="card-heading"><h3>New MT5 demo order</h3><span className="tag">US30 · MARKET</span></div>
+    <div className="welcome"><div><h1>MT5 Execution</h1><div className="muted">Explicit demo/live mode · account-bound market orders · broker acknowledgement and audit history.</div></div><div className="demo-badge">● {environment.toUpperCase()} · MAX 0.10 LOTS</div></div>
+    <div className="card" style={{borderColor:'#8a6727',marginBottom:18}}><strong>Execution safety notice</strong><p className="muted" style={{lineHeight:1.65,marginBottom:0}}>Orders are routed only when the matching Worker environment feature flag and EA EnableExecution setting are enabled. The EA must be attached to the configured account and its ExecutionEnvironment must match the selected mode. LIVE submits real-money broker orders. Initial order type is MARKET, maximum 0.10 lots per order, with mandatory stop-loss and take-profit. Verify the broker symbol, account, margin, SL/TP and risk before enabling live mode.</p></div>
+    <div className="card" style={{marginBottom:18}}><div className="card-heading"><h3>New MT5 order</h3><span className="tag">US30 · MARKET</span></div>
       <form onSubmit={submit} className="form-grid" style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(180px,1fr))',gap:14}}>
+        <div className="field"><label>Execution environment</label><select value={environment} onChange={e=>setEnvironment(e.target.value)}><option value="demo">DEMO</option><option value="live">LIVE — REAL MONEY</option></select></div>
         <div className="field"><label>Instrument</label><input value="US30" readOnly/></div>
         <div className="field"><label>Direction</label><select value={side} onChange={e=>setSide(e.target.value)}><option value="BUY">BUY</option><option value="SELL">SELL</option></select></div>
         <div className="field"><label>Volume (lots · max 0.10)</label><input type="number" min="0.01" max="0.10" step="0.01" value={volume} onChange={e=>setVolume(e.target.value)} required/></div>
         <div className="field"><label>Stop-loss price</label><input type="number" min="0.00001" step="any" value={stopLoss} onChange={e=>setStopLoss(e.target.value)} placeholder="Required" required/></div>
         <div className="field"><label>Take-profit price</label><input type="number" min="0.00001" step="any" value={takeProfit} onChange={e=>setTakeProfit(e.target.value)} placeholder="Required" required/></div>
-        <div style={{display:'flex',alignItems:'end'}}><button className="execute-btn" type="submit" disabled={submitting} style={{width:'100%',opacity:submitting?.65:1}}>{submitting?'Queueing…':'Queue demo order'}</button></div>
+        <div style={{display:'flex',alignItems:'end'}}><button className="execute-btn" type="submit" disabled={submitting} style={{width:'100%',opacity:submitting?.65:1}}>{submitting?'Queueing…':`Queue ${environment.toUpperCase()} order`}</button></div>
       </form>
       {error&&<p className="negative" role="alert" style={{marginTop:12}}>{error}</p>}{notice&&<p className="positive" role="status" style={{marginTop:12}}>{notice}</p>}
     </div>
