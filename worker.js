@@ -1502,6 +1502,13 @@ function mt5ExecutionToken(request, env) {
   return Boolean(configured && constantTimeEqual(supplied, configured));
 }
 
+// Explicitly bind terminal polling and user-created commands to one account mode.
+// The safe default is demo; LIVE requires the operator to configure this variable.
+function mt5ConfiguredEnvironment(env) {
+  const value = String(env.MT5_ACCOUNT_ENVIRONMENT || "demo").trim().toLowerCase();
+  return ["demo", "live"].includes(value) ? value : null;
+}
+
 async function handleMT5ExecutionUserRoute(request, env, user, url) {
   if (!env.DB) return json({ ok: false, error: "Database unavailable." }, 503);
   // A single configured MT5 terminal must never be exposed to every paid user.
@@ -1515,6 +1522,10 @@ async function handleMT5ExecutionUserRoute(request, env, user, url) {
     try { body = await readJsonLimited(request, 8192); } catch { return json({ ok: false, error: "Invalid order payload." }, 400); }
     const environment = String(body.environment || "demo").toLowerCase();
     if (!['demo', 'live'].includes(environment)) return json({ ok: false, error: "Environment must be demo or live." }, 422);
+    const configuredEnvironment = mt5ConfiguredEnvironment(env);
+    if (!configuredEnvironment) return json({ ok: false, error: "MT5_ACCOUNT_ENVIRONMENT must be exactly demo or live." }, 503);
+    if (environment !== configuredEnvironment) return json({ ok: false, error: `Order mode ${environment} does not match configured MT5 account mode ${configuredEnvironment}.` }, 403);
+    if (environment === "live" && !String(env.MT5_ACCOUNT_OWNER_EMAIL || "").trim()) return json({ ok: false, error: "Live execution requires MT5_ACCOUNT_OWNER_EMAIL owner binding." }, 503);
     const gate = environment === "live" ? env.MT5_LIVE_EXECUTION_ENABLED : env.MT5_DEMO_EXECUTION_ENABLED;
     if (String(gate || "").toLowerCase() !== "true") {
       return json({ ok: false, error: `MT5 ${environment} execution is not enabled in Worker configuration.` }, 403);
@@ -1564,6 +1575,10 @@ async function handleMT5ExecutionPoll(request, env) {
   if (!env.DB) return json({ ok: false, error: "Database unavailable." }, 503);
   const requestedEnvironment = String(new URL(request.url).searchParams.get("environment") || "demo").toLowerCase();
   if (!['demo','live'].includes(requestedEnvironment)) return json({ ok: false, error: "Invalid execution environment." }, 422);
+  const configuredEnvironment = mt5ConfiguredEnvironment(env);
+  if (!configuredEnvironment) return json({ ok: false, error: "MT5_ACCOUNT_ENVIRONMENT must be exactly demo or live." }, 503);
+  if (requestedEnvironment !== configuredEnvironment) return json({ ok: false, error: `Poll mode ${requestedEnvironment} does not match configured MT5 account mode ${configuredEnvironment}.` }, 403);
+  if (requestedEnvironment === "live" && !String(env.MT5_ACCOUNT_OWNER_EMAIL || "").trim()) return json({ ok: false, error: "Live execution requires MT5_ACCOUNT_OWNER_EMAIL owner binding." }, 503);
   const modeGate = requestedEnvironment === "live" ? env.MT5_LIVE_EXECUTION_ENABLED : env.MT5_DEMO_EXECUTION_ENABLED;
   if (String(modeGate || "").toLowerCase() !== "true") return json({ ok: false, error: `MT5 ${requestedEnvironment} execution is disabled.` }, 403);
   const now = new Date().toISOString();
