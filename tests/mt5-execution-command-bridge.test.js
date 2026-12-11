@@ -26,7 +26,7 @@ function makeDB() {
 }
 
 const token = 't'.repeat(48);
-const envBase = { DB: makeDB(), MT5_BRIDGE_TOKEN: token, MT5_ACCOUNT_LOGIN: '12345678' };
+const envBase = { DB: makeDB(), MT5_BRIDGE_TOKEN: token, MT5_ACCOUNT_LOGIN: '12345678', MT5_DEMO_EXECUTION_ENABLED: 'true' };
 
 test('MT5 execution poll rejects missing bridge authentication', async () => {
   const response = await worker.fetch(new Request('https://tradelab.test/api/mt5/execution/poll?accountLogin=12345678'), envBase);
@@ -71,4 +71,21 @@ test('MT5 execution acknowledgement accepts an explicit unknown submission outco
   const body = await response.json();
   assert.equal(body.status, 'SUBMISSION_UNKNOWN');
   assert.equal(body.brokerOrderId, null);
+});
+
+test('MT5 execution poll refuses live mode when configured account mode is demo', async () => {
+  const response = await worker.fetch(new Request('https://tradelab.test/api/mt5/execution/poll?accountLogin=12345678&environment=live', {
+    headers: { Authorization: `Bearer ${token}` }
+  }), envBase);
+  assert.equal(response.status, 403);
+  assert.match((await response.json()).error, /does not match configured MT5 account mode demo/i);
+});
+
+test('MT5 execution poll requires explicit owner binding for configured live mode', async () => {
+  const env = { ...envBase, MT5_ACCOUNT_ENVIRONMENT: 'live', MT5_LIVE_EXECUTION_ENABLED: 'true' };
+  const response = await worker.fetch(new Request('https://tradelab.test/api/mt5/execution/poll?accountLogin=12345678&environment=live', {
+    headers: { Authorization: `Bearer ${token}` }
+  }), env);
+  assert.equal(response.status, 503);
+  assert.match((await response.json()).error, /OWNER_EMAIL/i);
 });
