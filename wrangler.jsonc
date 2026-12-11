@@ -29,7 +29,10 @@
   ],
 
   "vars": {
-    "ADMIN_EMAIL": "balancesilence11@gmail.com"
+    "ADMIN_EMAIL": "balancesilence11@gmail.com",
+    "MT5_DEMO_EXECUTION_ENABLED": "false",
+    "MT5_LIVE_EXECUTION_ENABLED": "false",
+    "MT5_EXECUTION_SYMBOLS": "EURUSD,GBPUSD,USDJPY,USDCHF,USDCAD,AUDUSD,NZDUSD,EURGBP,EURJPY,GBPJPY,AUDJPY,EURAUD,GBPAUD,XAUUSD,BTCUSD,US30,US500,NAS100,GER40,UK100"
   },
 
   "observability": {
