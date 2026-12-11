@@ -1511,25 +1511,26 @@ async function handleMT5ExecutionUserRoute(request, env, user, url) {
     return json({ ok: false, error: "This MT5 account is not assigned to the signed-in TradeLab user." }, 403);
   }
   if (request.method === "POST") {
-    if (String(env.MT5_DEMO_EXECUTION_ENABLED || "").toLowerCase() !== "true") {
-      return json({ ok: false, error: "MT5 demo execution is not enabled in Worker configuration." }, 403);
+    let body;
+    try { body = await readJsonLimited(request, 8192); } catch { return json({ ok: false, error: "Invalid order payload." }, 400); }
+    const environment = String(body.environment || "demo").toLowerCase();
+    if (!['demo', 'live'].includes(environment)) return json({ ok: false, error: "Environment must be demo or live." }, 422);
+    const gate = environment === "live" ? env.MT5_LIVE_EXECUTION_ENABLED : env.MT5_DEMO_EXECUTION_ENABLED;
+    if (String(gate || "").toLowerCase() !== "true") {
+      return json({ ok: false, error: `MT5 ${environment} execution is not enabled in Worker configuration.` }, 403);
     }
     const accountLogin = String(env.MT5_ACCOUNT_LOGIN || "").trim();
     if (!/^[0-9]{1,32}$/.test(accountLogin)) return json({ ok: false, error: "MT5_ACCOUNT_LOGIN is not configured." }, 503);
-    let body;
-    try { body = await readJsonLimited(request, 8192); } catch { return json({ ok: false, error: "Invalid order payload." }, 400); }
     let intent;
     try {
-      intent = validateBrokerOrder({ ...body, broker: "mt5", environment: "demo" }, { validationOnly: true });
+      intent = validateBrokerOrder({ ...body, broker: "mt5", environment }, { validationOnly: true });
     } catch (error) {
       return json({ ok: false, code: error.code || "ORDER_INVALID", error: error.message || "Invalid order." }, error.status || 422);
     }
-    const configuredSymbols = String(env.MT5_EXECUTION_SYMBOLS || "US30")
-      .split(",").map(value => value.trim().toUpperCase()).filter(Boolean);
-    if (!configuredSymbols.includes(intent.symbol) || intent.orderType !== "MARKET") {
-      return json({ ok: false, error: `MT5 demo execution accepts MARKET orders only for configured symbols: ${configuredSymbols.join(", ") || "none"}.` }, 422);
-    }
-    if (intent.quantity > 0.1) return json({ ok: false, error: "Initial MT5 demo bridge volume is capped at 0.10 lots." }, 422);
+    if (intent.orderType !== "MARKET") return json({ ok: false, error: "MT5 bridge currently accepts MARKET orders only." }, 422);
+    if (intent.quantity > 0.1) return json({ ok: false, error: "MT5 bridge volume is capped at 0.10 lots per order." }, 422);
+    const allowedSymbols = String(env.MT5_EXECUTION_SYMBOLS || "EURUSD,GBPUSD,USDJPY,USDCHF,USDCAD,AUDUSD,NZDUSD,EURGBP,EURJPY,GBPJPY,AUDJPY,EURAUD,GBPAUD,XAUUSD,BTCUSD,US30,US500,NAS100,GER40,UK100").split(',').map(s=>s.trim().toUpperCase()).filter(Boolean);
+    if (!allowedSymbols.includes(intent.symbol)) return json({ ok: false, error: `Symbol ${intent.symbol} is not in MT5_EXECUTION_SYMBOLS. Configure exact broker symbol names.` }, 422);
     if (!intent.stopLoss || !intent.takeProfit) {
       return json({ ok: false, error: "Both stop-loss and take-profit are required for MT5 demo orders." }, 422);
     }
@@ -1538,9 +1539,9 @@ async function handleMT5ExecutionUserRoute(request, env, user, url) {
     try {
       await env.DB.prepare(`INSERT INTO mt5_execution_commands
         (id, user_id, account_login, environment, symbol, side, order_type, volume, stop_loss, take_profit, client_order_id, status, created_at, updated_at)
-        VALUES (?, ?, ?, 'demo', ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)`)
-        .bind(id, user.id, accountLogin, intent.symbol, intent.side, intent.orderType, intent.quantity, intent.stopLoss, intent.takeProfit, intent.clientOrderId, now, now).run();
-      return json({ ok: true, commandId: id, status: "QUEUED", broker: "mt5", environment: "demo", accountLogin, symbol: intent.symbol, message: "Order queued. It is not considered accepted until MT5 returns a broker acknowledgement." }, 202);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)`)
+        .bind(id, user.id, accountLogin, environment, intent.symbol, intent.side, intent.orderType, intent.quantity, intent.stopLoss, intent.takeProfit, intent.clientOrderId, now, now).run();
+      return json({ ok: true, commandId: id, status: "QUEUED", broker: "mt5", environment, accountLogin, symbol: intent.symbol, message: "Order queued. It is not considered accepted until MT5 returns a broker acknowledgement." }, 202);
     } catch (error) {
       console.error("MT5 command queue insert failed:", error.message);
       return json({ ok: false, error: "Unable to queue MT5 command. Apply the MT5 execution migration first." }, 503);
@@ -1561,15 +1562,19 @@ async function handleMT5ExecutionPoll(request, env) {
   if (!/^[0-9]{1,32}$/.test(accountLogin)) return json({ ok: false, error: "MT5_ACCOUNT_LOGIN is not configured." }, 503);
   if (String(new URL(request.url).searchParams.get("accountLogin") || "") !== accountLogin) return json({ ok: false, error: "Terminal account does not match the configured MT5 account." }, 403);
   if (!env.DB) return json({ ok: false, error: "Database unavailable." }, 503);
+  const requestedEnvironment = String(new URL(request.url).searchParams.get("environment") || "demo").toLowerCase();
+  if (!['demo','live'].includes(requestedEnvironment)) return json({ ok: false, error: "Invalid execution environment." }, 422);
+  const modeGate = requestedEnvironment === "live" ? env.MT5_LIVE_EXECUTION_ENABLED : env.MT5_DEMO_EXECUTION_ENABLED;
+  if (String(modeGate || "").toLowerCase() !== "true") return json({ ok: false, error: `MT5 ${requestedEnvironment} execution is disabled.` }, 403);
   const now = new Date().toISOString();
   // Expire unclaimed requests quickly so a terminal reconnect cannot execute an old signal.
   await env.DB.prepare(`UPDATE mt5_execution_commands SET status = 'EXPIRED', updated_at = ? WHERE account_login = ? AND status = 'QUEUED' AND julianday(created_at) < julianday('now', '-2 minutes')`).bind(now, accountLogin).run();
   // Atomic claim prevents two terminal pollers from taking the same command.
   const command = await env.DB.prepare(`UPDATE mt5_execution_commands SET status = 'CLAIMED', claimed_at = ?, updated_at = ?
-    WHERE id = (SELECT id FROM mt5_execution_commands WHERE account_login = ? AND environment = 'demo' AND status = 'QUEUED' AND julianday(created_at) >= julianday('now', '-2 minutes') ORDER BY created_at LIMIT 1)
+    WHERE id = (SELECT id FROM mt5_execution_commands WHERE account_login = ? AND environment = ? AND status = 'QUEUED' AND julianday(created_at) >= julianday('now', '-2 minutes') ORDER BY created_at LIMIT 1)
     AND status = 'QUEUED' RETURNING id, symbol, side, order_type AS orderType, volume, stop_loss AS stopLoss, take_profit AS takeProfit, client_order_id AS clientOrderId`)
-    .bind(now, now, accountLogin).first();
-  return json({ ok: true, command: command ? { ...command, environment: "demo" } : null, polledAt: now });
+    .bind(now, now, accountLogin, requestedEnvironment).first();
+  return json({ ok: true, command: command ? { ...command, environment: requestedEnvironment } : null, polledAt: now });
 }
 
 async function handleMT5ExecutionAck(request, env) {
